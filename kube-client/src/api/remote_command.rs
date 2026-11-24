@@ -155,8 +155,10 @@ impl AttachedProcess {
         let task = tokio::spawn(start_message_loop(
             connection,
             stdin_reader,
-            stdout_writer,
-            stderr_writer,
+            OutputPipes {
+                stdout: stdout_writer,
+                stderr: stderr_writer,
+            },
             status_tx,
             terminal_resize_rx,
         ));
@@ -186,6 +188,11 @@ impl AttachedProcess {
     /// # }
     /// ```
     /// Only available if [`AttachParams`](super::AttachParams) had `stdin`.
+    ///
+    /// Dropping the writer does not close stdin. Call
+    /// [`shutdown`](tokio::io::AsyncWriteExt::shutdown) on it to signal EOF to the process.
+    /// With `v5.channel.k8s.io` this closes the stdin stream; older protocols close the whole
+    /// connection, so output that has not arrived yet can be lost.
     pub fn stdin(&mut self) -> Option<WriteHalf<SimplexStream>> {
         if !self.has_stdin {
             return None;
@@ -242,22 +249,25 @@ impl AttachedProcess {
     }
 
     /// Waits for the remote command task to complete.
+    ///
+    /// Output on stdout or stderr that was never taken with [`stdout`](Self::stdout) or
+    /// [`stderr`](Self::stderr) is discarded.
     pub async fn join(mut self) -> Result<(), Error> {
-        // Drop all streams before awaiting the task to prevent deadlocks.
-        // If stdout/stderr readers have not been drained, the background task
-        // blocks writing to the full DuplexStream buffer while join() blocks
-        // waiting for the task.
         if let Some(stdin) = &mut self.stdin_writer {
             let _ = stdin.shutdown().await;
         }
-        self.stdout_reader = None;
-        self.stderr_reader = None;
-        self.status_rx = None;
         self.terminal_resize_tx = None;
-        match self.task.take() {
-            Some(task) => task.await.unwrap_or_else(|e| Err(Error::Spawn(e))),
-            None => Ok(()),
-        }
+        let Some(task) = self.task.take() else {
+            return Ok(());
+        };
+        // Drain the readers that were never taken. Dropping a SimplexStream reader does not
+        // unblock a writer waiting on a full pipe, so the task and join() would wait on each
+        // other. The drain ends when the task closes the pipes on exit.
+        // Keep status_rx alive until the task is done so that sending the status succeeds.
+        let drain =
+            async { tokio::join!(drain(self.stdout_reader.take()), drain(self.stderr_reader.take())) };
+        let (res, _) = tokio::join!(task, drain);
+        res.unwrap_or_else(|e| Err(Error::Spawn(e)))
     }
 
     /// Take a future that resolves with any status object or when the sender is dropped.
@@ -299,11 +309,36 @@ const RESIZE_CHANNEL: u8 = 4;
 /// Used to signal that a channel has reached EOF. Only works on V5 of the protocol.
 const CLOSE_CHANNEL: u8 = 255;
 
+async fn drain(reader: Option<ReadHalf<SimplexStream>>) {
+    if let Some(mut reader) = reader {
+        let _ = tokio::io::copy(&mut reader, &mut tokio::io::sink()).await;
+    }
+}
+
+/// Writers for stdout and stderr that close their pipes when dropped.
+///
+/// A dropped `SimplexStream` writer does not close the pipe, so a reader would wait for EOF
+/// forever. The message loop owns the writers through this guard, so readers see EOF on every
+/// exit path: normal end, errors, and abort or drop of the task. The guard is created outside
+/// the task, so it also runs when the task is aborted before its first poll.
+struct OutputPipes {
+    stdout: Option<WriteHalf<SimplexStream>>,
+    stderr: Option<WriteHalf<SimplexStream>>,
+}
+
+impl Drop for OutputPipes {
+    fn drop(&mut self) {
+        for writer in [&mut self.stdout, &mut self.stderr].into_iter().flatten() {
+            // SimplexStream::poll_shutdown is always ready.
+            let _ = writer.shutdown().now_or_never();
+        }
+    }
+}
+
 async fn start_message_loop(
     connection: Connection,
     stdin: ReadHalf<SimplexStream>,
-    mut stdout: Option<WriteHalf<SimplexStream>>,
-    mut stderr: Option<WriteHalf<SimplexStream>>,
+    mut output: OutputPipes,
     status_tx: StatusSender,
     mut terminal_size_rx: Option<TerminalSizeReceiver>,
 ) -> Result<(), Error> {
@@ -342,12 +377,12 @@ async fn start_message_loop(
             server_message = server_recv.next() => {
                 match server_message {
                     Some(Ok(Message::Stdout(bin))) => {
-                        if let Some(stdout) = stdout.as_mut() {
+                        if let Some(stdout) = output.stdout.as_mut() {
                             stdout.write_all(&bin[1..]).await.map_err(Error::WriteStdout)?;
                         }
                     },
                     Some(Ok(Message::Stderr(bin))) => {
-                        if let Some(stderr) = stderr.as_mut() {
+                        if let Some(stderr) = output.stderr.as_mut() {
                             stderr.write_all(&bin[1..]).await.map_err(Error::WriteStderr)?;
                         }
                     },
@@ -382,7 +417,7 @@ async fn start_message_loop(
                         return Err(Error::ReadStdin(err));
                     }
                     None => {
-                        // Stdin closed (writer half dropped).
+                        // Stdin closed (writer half shut down; dropping it does not close the pipe).
                         // Let the server know we reached the end of stdin.
                         if supports_stream_close {
                             // Signal stdin has reached EOF.
@@ -421,14 +456,7 @@ async fn start_message_loop(
         }
     }
 
-    if let Some(mut stdout) = stdout {
-        let _ = stdout.shutdown().await;
-    }
-
-    if let Some(mut stderr) = stderr {
-        let _ = stderr.shutdown().await;
-    }
-
+    // `output` closes the stdout and stderr pipes when dropped here.
     Ok(())
 }
 
@@ -461,5 +489,153 @@ async fn filter_message(wsm: Result<ws::Message, ws::Error>) -> Option<Result<Me
         // Fatal errors. `WebSocketStream` turns `ConnectionClosed` and `AlreadyClosed` into `None`.
         // So these are unrecoverables.
         Err(err) => Some(Err(err)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use futures::SinkExt;
+    use k8s_openapi::api::core::v1::Pod;
+    use tokio::{
+        io::AsyncReadExt,
+        net::{TcpListener, TcpStream},
+    };
+    use tokio_tungstenite::WebSocketStream;
+
+    use super::{Error, STATUS_CHANNEL, STDOUT_CHANNEL, ws};
+    use crate::{Api, Client, Config, api::AttachParams};
+
+    /// Serves one `v5.channel.k8s.io` exec connection with `server`.
+    async fn fake_apiserver<F, Fut>(server: F) -> Api<Pod>
+    where
+        F: FnOnce(WebSocketStream<TcpStream>) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            // the error type is fixed by tungstenite's handshake Callback trait
+            #[allow(clippy::result_large_err)]
+            let callback = |_: &ws::handshake::server::Request, mut res: ws::handshake::server::Response| {
+                res.headers_mut().insert(
+                    http::header::SEC_WEBSOCKET_PROTOCOL,
+                    http::HeaderValue::from_static("v5.channel.k8s.io"),
+                );
+                Ok(res)
+            };
+            let ws = tokio_tungstenite::accept_hdr_async(tcp, callback).await.unwrap();
+            server(ws).await;
+        });
+        let config = Config::new(format!("http://{addr}").parse().unwrap());
+        Api::namespaced(Client::try_from(config).unwrap(), "default")
+    }
+
+    fn frame(channel: u8, data: &[u8]) -> ws::Message {
+        ws::Message::binary([&[channel], data].concat())
+    }
+
+    fn status_success() -> ws::Message {
+        frame(STATUS_CHANNEL, br#"{"metadata":{},"status":"Success"}"#)
+    }
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    // #1978: stdout not taken and more output than the pipe buffer holds.
+    #[tokio::test]
+    async fn join_with_unread_stdout_does_not_hang() {
+        let pods = fake_apiserver(|mut ws| async move {
+            ws.send(frame(STDOUT_CHANNEL, &[b'x'; 4096])).await.unwrap();
+            ws.send(status_success()).await.unwrap();
+            ws.close(None).await.unwrap();
+            futures::future::pending::<()>().await;
+        })
+        .await;
+        let attached = pods
+            .exec("p", vec!["big"], &AttachParams::default().stderr(false))
+            .await
+            .unwrap();
+        let res = tokio::time::timeout(TIMEOUT, attached.join()).await;
+        assert!(matches!(res, Ok(Ok(()))), "join returned {res:?}");
+    }
+
+    // The Success status arrives after join() started and take_status() was never called.
+    #[tokio::test]
+    async fn join_without_take_status_is_ok() {
+        let pods = fake_apiserver(|mut ws| async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            ws.send(status_success()).await.unwrap();
+            ws.close(None).await.unwrap();
+            futures::future::pending::<()>().await;
+        })
+        .await;
+        let attached = pods
+            .exec("p", vec!["true"], &AttachParams::default().stderr(false))
+            .await
+            .unwrap();
+        let res = tokio::time::timeout(TIMEOUT, attached.join()).await;
+        assert!(matches!(res, Ok(Ok(()))), "join returned {res:?}");
+    }
+
+    #[tokio::test]
+    async fn stdout_reaches_eof_when_the_connection_breaks() {
+        let pods = fake_apiserver(|mut ws| async move {
+            ws.send(frame(STDOUT_CHANNEL, b"partial")).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            // TCP closed without a websocket close handshake
+            drop(ws);
+        })
+        .await;
+        let mut attached = pods
+            .exec("p", vec!["x"], &AttachParams::default().stderr(false))
+            .await
+            .unwrap();
+        let mut stdout = attached.stdout().unwrap();
+        let mut out = vec![];
+        let read = tokio::time::timeout(TIMEOUT, stdout.read_to_end(&mut out)).await;
+        assert!(matches!(read, Ok(Ok(7))), "read_to_end returned {read:?}");
+        assert_eq!(out, b"partial");
+        let res = tokio::time::timeout(TIMEOUT, attached.join()).await;
+        assert!(
+            matches!(res, Ok(Err(Error::ReceiveWebSocketMessage(_)))),
+            "join returned {res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stdout_reaches_eof_after_abort() {
+        let pods = fake_apiserver(|mut ws| async move {
+            ws.send(frame(STDOUT_CHANNEL, b"partial")).await.unwrap();
+            futures::future::pending::<()>().await;
+        })
+        .await;
+        let mut attached = pods
+            .exec("p", vec!["x"], &AttachParams::default().stderr(false))
+            .await
+            .unwrap();
+        let mut stdout = attached.stdout().unwrap();
+        let mut buf = [0; 7];
+        stdout.read_exact(&mut buf).await.unwrap();
+        attached.abort();
+        let mut rest = vec![];
+        let read = tokio::time::timeout(TIMEOUT, stdout.read_to_end(&mut rest)).await;
+        assert!(matches!(read, Ok(Ok(0))), "read_to_end returned {read:?}");
+    }
+
+    // The task is aborted before its first poll, so its body never runs.
+    #[tokio::test]
+    async fn stdout_reaches_eof_when_dropped_right_away() {
+        let pods = fake_apiserver(|_ws| futures::future::pending()).await;
+        let mut attached = pods
+            .exec("p", vec!["x"], &AttachParams::default().stderr(false))
+            .await
+            .unwrap();
+        let mut stdout = attached.stdout().unwrap();
+        drop(attached);
+        let mut out = vec![];
+        let read = tokio::time::timeout(TIMEOUT, stdout.read_to_end(&mut out)).await;
+        assert!(matches!(read, Ok(Ok(0))), "read_to_end returned {read:?}");
     }
 }
