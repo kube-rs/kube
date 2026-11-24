@@ -635,6 +635,21 @@ mod test {
     }
 
     #[test]
+    fn delete_collection_empty_continue_keeps_resource_version() {
+        let url = corev1::Pod::url_path(&(), Some("ns"));
+        let dp = DeleteParams::default();
+        let lp = ListParams::default()
+            .at("500")
+            .matching(VersionMatch::Exact)
+            .continue_token("");
+        let req = Request::new(url).delete_collection(&dp, &lp).unwrap();
+        assert_eq!(
+            req.uri().query().unwrap(),
+            "&resourceVersion=500&resourceVersionMatch=Exact"
+        );
+    }
+
+    #[test]
     fn delete_collection_invalid_resource_version_combination() {
         let url = corev1::Pod::url_path(&(), Some("ns"));
         let dp = DeleteParams::default();
@@ -829,6 +844,21 @@ mod test {
             .matching(VersionMatch::Exact);
         let req = Request::new(url).list(&gp).unwrap();
         assert_eq!(req.uri().query().unwrap(), "&limit=50&continue=1234");
+    }
+
+    #[test]
+    fn list_empty_continue_keeps_resource_version() {
+        let url = corev1::Pod::url_path(&(), Some("ns"));
+        let gp = ListParams::default()
+            .limit(50)
+            .continue_token("")
+            .at("9999")
+            .matching(VersionMatch::Exact);
+        let req = Request::new(url).list(&gp).unwrap();
+        assert_eq!(
+            req.uri().query().unwrap(),
+            "&limit=50&resourceVersion=9999&resourceVersionMatch=Exact"
+        );
     }
 
     #[test]
