@@ -380,6 +380,42 @@ pub struct ShardSelector<State = Incomplete> {
 }
 
 impl ShardSelector<Incomplete> {
+    /// Select this controller replica's share of the complete 64-bit hash space.
+    ///
+    /// `replicas` is the total controller replica count, shared by every instance.
+    /// `ordinal` is this instance's zero-based index in `0..replicas`, for example
+    /// its StatefulSet pod ordinal. Ranges are adjacent and differ in size by at
+    /// most one hash value. This does not guarantee equal object counts.
+    ///
+    /// Returns an error if `replicas` is zero or `ordinal` is outside `0..replicas`.
+    /// Use [`Self::new`] and [`Self::range`] for explicit ranges instead.
+    ///
+    /// ```
+    /// use kube::core::params::{ShardFieldSelector, ShardSelector, WatchParams};
+    ///
+    /// let selector = ShardSelector::for_replica(ShardFieldSelector::UID, 1, 3)?;
+    /// let params = WatchParams::default().shard_selector(selector);
+    /// # Ok::<(), kube::core::request::Error>(())
+    /// ```
+    pub fn for_replica(
+        field_selector: ShardFieldSelector,
+        ordinal: u32,
+        replicas: u32,
+    ) -> Result<ShardSelector<Complete>, Error> {
+        if replicas == 0 || ordinal >= replicas {
+            return Err(Error::Validation(
+                "The replica count must be non-zero and the ordinal must be less than the replica count"
+                    .into(),
+            ));
+        }
+        let hash_space_end = 1_u128 << 64;
+        let ordinal = u128::from(ordinal);
+        let replicas = u128::from(replicas);
+        let start = hash_space_end * ordinal / replicas;
+        let end = hash_space_end * (ordinal + 1) / replicas;
+        Self::new(field_selector).range(start..end)
+    }
+
     /// Start a shard selector with the field used to determine shards.
     #[must_use]
     pub fn new(field_selector: ShardFieldSelector) -> Self {
@@ -1054,6 +1090,43 @@ mod test {
                     expected
                 );
             }
+        }
+    }
+
+    #[test]
+    fn shard_selector_for_replica_partitions_complete_hash_space() {
+        for field in [ShardFieldSelector::UID, ShardFieldSelector::Namespace] {
+            for replicas in [1, 2, 3, 7, 16] {
+                let mut previous_end = 0;
+                let min_size = (1_u128 << 64) / u128::from(replicas);
+                for ordinal in 0..replicas {
+                    let selector = ShardSelector::for_replica(field.clone(), ordinal, replicas).unwrap();
+                    assert_eq!(selector.field_selector, field);
+                    assert_eq!(selector.ranges.len(), 1);
+                    let range = &selector.ranges[0];
+                    assert_eq!(range.start, previous_end);
+                    let size = range.end - range.start;
+                    assert!(size == min_size || size == min_size + 1);
+                    previous_end = range.end;
+                }
+                assert_eq!(previous_end, 1_u128 << 64);
+            }
+        }
+    }
+
+    #[test]
+    fn shard_selector_for_replica_handles_largest_replica_count() {
+        let first = ShardSelector::for_replica(ShardFieldSelector::UID, 0, u32::MAX).unwrap();
+        let last = ShardSelector::for_replica(ShardFieldSelector::UID, u32::MAX - 1, u32::MAX).unwrap();
+        assert_eq!(first.ranges, vec![0..((1_u128 << 64) / u128::from(u32::MAX))]);
+        assert_eq!(last.ranges[0].end, 1_u128 << 64);
+        assert!(!last.ranges[0].is_empty());
+    }
+
+    #[test]
+    fn shard_selector_for_replica_rejects_invalid_ordinals_and_counts() {
+        for (ordinal, replicas) in [(0, 0), (1, 1), (3, 3), (4, 3), (u32::MAX, u32::MAX)] {
+            assert!(ShardSelector::for_replica(ShardFieldSelector::UID, ordinal, replicas).is_err());
         }
     }
 
