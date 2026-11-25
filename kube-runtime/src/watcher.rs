@@ -265,6 +265,12 @@ pub struct Config {
     ///
     /// Applies to pagination, streaming initialization, resumed watches, and relists.
     /// Defaults to no shard restriction.
+    ///
+    /// Requires the apiserver's `ShardedListAndWatch` feature gate. If disabled,
+    /// the server silently ignores this selector and every replica receives all
+    /// matching objects, potentially reconciling the same objects.
+    /// This option does not detect or enforce server support.
+    /// See the [sharding guidance](https://kube.rs/controllers/scaling/#sharding).
     pub shard_selector: Option<ShardSelector<Complete>>,
 
     /// Timeout for the watch call.
@@ -339,6 +345,9 @@ impl Default for Config {
 /// ```
 impl Config {
     /// Configure the shard selector for all list and watch requests.
+    ///
+    /// See [`Self::shard_selector`] for the feature gate requirements and the
+    /// risk of duplicate reconciliation when the server ignores the selector.
     #[must_use]
     pub fn shard_selector(mut self, selector: ShardSelector<Complete>) -> Self {
         self.shard_selector = Some(selector);

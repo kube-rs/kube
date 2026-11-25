@@ -80,6 +80,11 @@ pub struct ListParams {
     /// Kubernetes 1.36 Sharded List/Watch selector.
     ///
     /// See <https://kubernetes.io/docs/reference/using-api/api-concepts/#sharded-list-and-watch>.
+    ///
+    /// Requires the apiserver's `ShardedListAndWatch` feature gate. If disabled,
+    /// the server ignores this selector and returns every matching object.
+    /// See the [sharding guidance](https://kube.rs/controllers/scaling/#sharding)
+    /// and the warning on [`ShardSelector`].
     pub shard_selector: Option<ShardSelector<Complete>>,
 }
 
@@ -351,6 +356,17 @@ pub struct Complete;
 ///
 /// Add a range to complete the selector before using it in watch parameters.
 ///
+/// # Feature gate warning
+///
+/// The apiserver must support and enable `ShardedListAndWatch`. When the feature
+/// gate is disabled, the server silently ignores the selector: lists return all
+/// matching objects and watches return the full matching stream. Controller
+/// replicas requesting disjoint shards can therefore reconcile the same objects.
+/// Setting a selector does not detect or enforce server support.
+///
+/// See the [sharding guidance](https://kube.rs/controllers/scaling/#sharding)
+/// before relying on shard selection for controller partitioning.
+///
 /// ```
 /// use kube::core::params::{ShardFieldSelector, ShardSelector, WatchParams};
 ///
@@ -522,8 +538,15 @@ pub struct WatchParams {
     ///   Invalid error is returned.
     pub send_initial_events: bool,
 
-    /// Kubernetes 1.36 Sharded List/Watch
-    /// https://kubernetes.io/docs/reference/using-api/api-concepts/#sharded-list-and-watch
+    /// Kubernetes 1.36 Sharded List/Watch selector.
+    ///
+    /// See <https://kubernetes.io/docs/reference/using-api/api-concepts/#sharded-list-and-watch>.
+    ///
+    /// Requires the apiserver's `ShardedListAndWatch` feature gate. If disabled,
+    /// the server ignores this selector and returns the full matching stream.
+    /// Replicas requesting disjoint shards may all reconcile the same objects.
+    /// See the [sharding guidance](https://kube.rs/controllers/scaling/#sharding)
+    /// and the warning on [`ShardSelector`].
     pub shard_selector: Option<ShardSelector<Complete>>,
 }
 
