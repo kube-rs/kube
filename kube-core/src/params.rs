@@ -76,6 +76,11 @@ pub struct ListParams {
     ///
     /// See <https://kubernetes.io/docs/reference/using-api/api-concepts/#resource-versions> for details.
     pub resource_version: Option<String>,
+
+    /// Kubernetes 1.36 Sharded List/Watch selector.
+    ///
+    /// See <https://kubernetes.io/docs/reference/using-api/api-concepts/#sharded-list-and-watch>.
+    pub shard_selector: Option<ShardSelector<Complete>>,
 }
 
 impl ListParams {
@@ -101,6 +106,9 @@ impl ListParams {
         }
         if let Some(labels) = &self.label_selector {
             qp.append_pair("labelSelector", labels);
+        }
+        if let Some(selector) = &self.shard_selector {
+            selector.populate_qp(qp);
         }
         if let Some(limit) = &self.limit {
             qp.append_pair("limit", &limit.to_string());
@@ -136,6 +144,13 @@ impl ListParams {
 ///     .labels("kubernetes.io/lifecycle=spot");
 /// ```
 impl ListParams {
+    /// Configure the shard selector using at least one valid shard range.
+    #[must_use]
+    pub fn shard_selector(mut self, selector: ShardSelector<Complete>) -> Self {
+        self.shard_selector = Some(selector);
+        self
+    }
+
     /// Set the timeout field
     ///
     /// Has no effect since this value is not sent with list requests.
@@ -395,6 +410,27 @@ impl<State> ShardSelector<State> {
     }
 }
 
+impl ShardSelector<Complete> {
+    fn populate_qp(&self, qp: &mut form_urlencoded::Serializer<String>) {
+        let field = match self.field_selector {
+            ShardFieldSelector::UID => "object.metadata.uid",
+            ShardFieldSelector::Namespace => "object.metadata.namespace",
+        };
+        let ranges = self
+            .ranges
+            .iter()
+            .map(|range| {
+                format!(
+                    "shardRange({field}, '0x{:016x}', '0x{:016x}')",
+                    range.start, range.end
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" || ");
+        qp.append_pair("shardSelector", &ranges);
+    }
+}
+
 /// Common query parameters used in watch calls on collections
 #[derive(Clone, Debug, PartialEq)]
 pub struct WatchParams {
@@ -485,22 +521,7 @@ impl WatchParams {
             qp.append_pair("resourceVersionMatch", "NotOlderThan");
         }
         if let Some(selector) = &self.shard_selector {
-            let field = match &selector.field_selector {
-                ShardFieldSelector::UID => "object.metadata.uid",
-                ShardFieldSelector::Namespace => "object.metadata.namespace",
-            };
-            let ranges = selector
-                .ranges
-                .iter()
-                .map(|range| {
-                    format!(
-                        "shardRange({field}, '0x{:016x}', '0x{:016x}')",
-                        range.start, range.end
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(" || ");
-            qp.append_pair("shardSelector", &ranges);
+            selector.populate_qp(qp);
         }
     }
 }
@@ -1001,6 +1022,40 @@ mod test {
     use crate::{Expression, Selector, params::WatchParams};
 
     use super::{Complete, DeleteParams, ListParams, PatchParams, ShardFieldSelector, ShardSelector};
+
+    #[test]
+    fn list_shard_selector_populates_query_parameter_on_every_page() {
+        for field in [ShardFieldSelector::UID, ShardFieldSelector::Namespace] {
+            let selector = ShardSelector::new(field)
+                .range(0..(1_u128 << 63))
+                .unwrap()
+                .range((1_u128 << 63)..(1_u128 << 64))
+                .unwrap();
+            let wp = WatchParams::default().shard_selector(selector.clone());
+            let mut watch_qp = form_urlencoded::Serializer::new(String::new());
+            wp.populate_qp(&mut watch_qp);
+            let watch_query = watch_qp.finish();
+            let expected = form_urlencoded::parse(watch_query.as_bytes())
+                .find(|(key, _)| key == "shardSelector")
+                .unwrap()
+                .1
+                .into_owned();
+
+            let lp = ListParams::default().shard_selector(selector).limit(1);
+            for page in [lp.clone(), lp.continue_token("next-page")] {
+                let mut qp = form_urlencoded::Serializer::new(String::new());
+                page.populate_qp(&mut qp);
+                let query = qp.finish();
+                assert_eq!(
+                    form_urlencoded::parse(query.as_bytes())
+                        .find(|(key, _)| key == "shardSelector")
+                        .unwrap()
+                        .1,
+                    expected
+                );
+            }
+        }
+    }
 
     #[test]
     fn shard_selector_rejects_invalid_ranges() {
