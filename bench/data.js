@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795654723414,
+  "lastUpdate": 1796053264141,
   "repoUrl": "https://github.com/kube-rs/kube",
   "entries": {
     "Benchmark": [
@@ -12695,6 +12695,105 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/kube-rs/kube/commit/45bb874b3737d43dca7e4bd61cef85e5614a1f1d"
         },
         "date": 1795654722294,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "init_listwatch - peak_bytes",
+            "value": 55194619,
+            "unit": "bytes"
+          },
+          {
+            "name": "init_listwatch - total_allocated",
+            "value": 76715088,
+            "unit": "bytes"
+          },
+          {
+            "name": "init_listwatch - alloc_count",
+            "value": 578023,
+            "unit": "allocations"
+          },
+          {
+            "name": "steady_state - peak_bytes",
+            "value": 71381202,
+            "unit": "bytes"
+          },
+          {
+            "name": "steady_state - total_allocated",
+            "value": 109519220,
+            "unit": "bytes"
+          },
+          {
+            "name": "steady_state - alloc_count",
+            "value": 799021,
+            "unit": "allocations"
+          },
+          {
+            "name": "relist - peak_bytes",
+            "value": 99797302,
+            "unit": "bytes"
+          },
+          {
+            "name": "relist - total_allocated",
+            "value": 174518628,
+            "unit": "bytes"
+          },
+          {
+            "name": "relist - alloc_count",
+            "value": 1189035,
+            "unit": "allocations"
+          },
+          {
+            "name": "init_without_modify - peak_bytes",
+            "value": 141298836,
+            "unit": "bytes"
+          },
+          {
+            "name": "init_without_modify - total_allocated",
+            "value": 205865000,
+            "unit": "bytes"
+          },
+          {
+            "name": "init_without_modify - alloc_count",
+            "value": 1298020,
+            "unit": "allocations"
+          },
+          {
+            "name": "init_with_modify - peak_bytes",
+            "value": 134853452,
+            "unit": "bytes"
+          },
+          {
+            "name": "init_with_modify - total_allocated",
+            "value": 162895000,
+            "unit": "bytes"
+          },
+          {
+            "name": "init_with_modify - alloc_count",
+            "value": 1058021,
+            "unit": "allocations"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "kai@proximabio.com",
+            "name": "Kai Wohlfahrt",
+            "username": "kwohlfahrt"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b5747ab0672af0e21b3118c7835a173f56d1e094",
+          "message": "fix(runtime): fix graceful shutdown before store is ready (#2183)\n\n* fix(runtime): fix graceful shutdown before store is ready\n\nFixes #2176. Adds a unit test for the runner behaviour, and a top-level\nregression test for the issue reproducer.\n\nSigned-off-by: Kai Wohlfahrt <kai@proximabio.com>\n\n* test(runtime): test tasks started during shutdown\n\nThis was previously broken as `slots.len()` was only computed at the\nstart of the poll, instead of on every loop.\n\nSigned-off-by: Kai Wohlfahrt <kai@proximabio.com>\n\n* Clarify what graceful_shutdown_on does to the watches\n\nSigned-off-by: doxxx93 <doxxx93@gmail.com>\n\n---------\n\nSigned-off-by: Kai Wohlfahrt <kai@proximabio.com>\nSigned-off-by: doxxx93 <doxxx93@gmail.com>\nCo-authored-by: doxxx93 <doxxx93@gmail.com>",
+          "timestamp": "2026-12-01T00:39:30+09:00",
+          "tree_id": "ab88c1891d6d636a8108d7b55ac72cadfe9de2a4",
+          "url": "https://github.com/kube-rs/kube/commit/b5747ab0672af0e21b3118c7835a173f56d1e094"
+        },
+        "date": 1796053262924,
         "tool": "customSmallerIsBetter",
         "benches": [
           {
