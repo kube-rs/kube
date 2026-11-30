@@ -2,6 +2,7 @@ use crate::{
     Api, Client,
     runtime::{
         WatchStreamExt,
+        controller::{Action, Controller},
         watcher::{Config, watcher},
     },
 };
@@ -13,6 +14,7 @@ use kube_derive::CustomResource;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::{convert::Infallible, sync::Arc, time::Duration};
 
 #[derive(CustomResource, Deserialize, Serialize, Clone, Debug, JsonSchema)]
 #[kube(group = "kube.rs", version = "v1", kind = "Hack")]
@@ -45,6 +47,28 @@ async fn watchers_respect_pagination_limits() {
     assert_eq!(third.spec.num, 3);
     assert!(poll!(stream.next()).is_pending());
     timeout_after_1s(mocksrv).await;
+}
+
+#[tokio::test]
+async fn controller_shuts_down_gracefully_before_store_is_ready() {
+    // Regression test for https://github.com/kube-rs/kube/issues/2176
+    // No scenario is run, so the mock apiserver never answers and the store can never become ready
+    let (client, _fakeserver) = testcontext();
+
+    let api: Api<Hack> = Api::all(client);
+    let controller = Controller::new(api, Config::default())
+        // Shutdown is requested before the first list has completed
+        .graceful_shutdown_on(std::future::ready(()))
+        .run(
+            |_, _| async { Ok::<_, Infallible>(Action::await_change()) },
+            |_, _, _| Action::await_change(),
+            Arc::new(()),
+        )
+        .for_each(|_| async {});
+
+    tokio::time::timeout(Duration::from_secs(1), controller)
+        .await
+        .expect("controller should terminate when shut down before its store is ready");
 }
 
 // ------------------------------------------------------------------------
