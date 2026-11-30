@@ -189,13 +189,22 @@ impl Request {
 /// Subresources
 impl Request {
     /// Get an instance of the subresource
+    ///
+    /// `subresource_name` is appended to the object path as is, without encoding,
+    /// e.g. `pods/{name}/status`. It may contain `/` for nested paths such as `proxy/some/path`.
+    ///
+    /// # Security
+    ///
+    /// Pass a fixed subresource name, not untrusted input. A `..` segment can make the
+    /// request reach a different path with this client's credentials. A `?` starts the
+    /// query string, and a `#` drops the rest of the URL.
     pub fn get_subresource(
         &self,
         subresource_name: &str,
         name: &str,
     ) -> Result<http::Request<Vec<u8>>, Error> {
         validate_name(name)?;
-        let target = format!("{}/{}/{}", self.url_path, encode(name), encode(subresource_name));
+        let target = format!("{}/{}/{}", self.url_path, encode(name), subresource_name);
         let mut qp = form_urlencoded::Serializer::new(target);
         let urlstr = qp.finish();
         let req = http::Request::get(urlstr);
@@ -203,6 +212,8 @@ impl Request {
     }
 
     /// Create an instance of the subresource
+    ///
+    /// See [`Request::get_subresource`] for how `subresource_name` is handled.
     pub fn create_subresource(
         &self,
         subresource_name: &str,
@@ -211,7 +222,7 @@ impl Request {
         data: Vec<u8>,
     ) -> Result<http::Request<Vec<u8>>, Error> {
         validate_name(name)?;
-        let target = format!("{}/{}/{}?", self.url_path, encode(name), encode(subresource_name));
+        let target = format!("{}/{}/{}?", self.url_path, encode(name), subresource_name);
         let mut qp = form_urlencoded::Serializer::new(target);
         pp.populate_qp(&mut qp);
         let urlstr = qp.finish();
@@ -220,6 +231,8 @@ impl Request {
     }
 
     /// Patch an instance of the subresource
+    ///
+    /// See [`Request::get_subresource`] for how `subresource_name` is handled.
     pub fn patch_subresource<P: serde::Serialize>(
         &self,
         subresource_name: &str,
@@ -229,7 +242,7 @@ impl Request {
     ) -> Result<http::Request<Vec<u8>>, Error> {
         validate_name(name)?;
         pp.validate(patch)?;
-        let target = format!("{}/{}/{}?", self.url_path, encode(name), encode(subresource_name));
+        let target = format!("{}/{}/{}?", self.url_path, encode(name), subresource_name);
         let mut qp = form_urlencoded::Serializer::new(target);
         pp.populate_qp(&mut qp);
         let urlstr = qp.finish();
@@ -242,6 +255,8 @@ impl Request {
     }
 
     /// Replace an instance of the subresource
+    ///
+    /// See [`Request::get_subresource`] for how `subresource_name` is handled.
     pub fn replace_subresource(
         &self,
         subresource_name: &str,
@@ -250,7 +265,7 @@ impl Request {
         data: Vec<u8>,
     ) -> Result<http::Request<Vec<u8>>, Error> {
         validate_name(name)?;
-        let target = format!("{}/{}/{}?", self.url_path, encode(name), encode(subresource_name));
+        let target = format!("{}/{}/{}?", self.url_path, encode(name), subresource_name);
         let mut qp = form_urlencoded::Serializer::new(target);
         pp.populate_qp(&mut qp);
         let urlstr = qp.finish();
@@ -642,12 +657,12 @@ mod test {
     }
 
     #[test]
-    fn get_subresource_encodes_subresource_name() {
+    fn get_subresource_appends_subresource_name_as_is() {
         let r = Request::new(appsv1::Deployment::url_path(&(), Some("ns")));
-        let req = r.get_subresource("a/b#c", "x").unwrap();
+        let req = r.get_subresource("proxy/a%20b", "x").unwrap();
         assert_eq!(
             req.uri().path(),
-            "/apis/apps/v1/namespaces/ns/deployments/x/a%2Fb%23c"
+            "/apis/apps/v1/namespaces/ns/deployments/x/proxy/a%20b"
         );
     }
 
