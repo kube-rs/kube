@@ -395,6 +395,35 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn runner_should_finish_tasks_started_while_scheduler_shuts_down() {
+        let (sched_tx, sched_rx) = mpsc::unbounded();
+        sched_tx
+            .unbounded_send(ScheduleRequest {
+                message: 1u8,
+                run_at: Instant::now(),
+            })
+            .unwrap();
+        let mut sched_tx = Some(sched_tx);
+        let runner = Runner::new(scheduler(sched_rx), 0, |msg: &u8| {
+            // Shut the scheduler down as soon as the task has been started
+            drop(sched_tx.take());
+            let msg = *msg;
+            Box::pin(async move {
+                // Ensure that the task is still running after its first poll
+                yield_now().await;
+                msg
+            })
+        });
+        assert_eq!(
+            timeout(Duration::from_secs(1), runner.try_collect::<Vec<_>>())
+                .await
+                .expect("runner should terminate once its tasks have finished")
+                .unwrap(),
+            vec![1]
+        );
+    }
+
     // A Future that is Ready after the specified duration from its initialization.
     struct DurationalFuture {
         start: Instant,
