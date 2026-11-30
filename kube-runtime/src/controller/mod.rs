@@ -1420,7 +1420,8 @@ where
     /// Start a graceful shutdown when `trigger` resolves. Once a graceful shutdown has been initiated:
     ///
     /// - No new reconciliations are started from the scheduler
-    /// - The underlying Kubernetes watch is terminated
+    /// - No new events are read from the underlying Kubernetes watches. Their connections
+    ///   are closed once the [`Stream`] returned by [`Controller::run`] is dropped
     /// - All running reconciliations are allowed to finish
     /// - [`Controller::run`]'s [`Stream`] terminates once all running reconciliations are done.
     ///
