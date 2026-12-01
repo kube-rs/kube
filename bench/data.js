@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796118906719,
+  "lastUpdate": 1796120991418,
   "repoUrl": "https://github.com/kube-rs/kube",
   "entries": {
     "Benchmark": [
@@ -12893,6 +12893,105 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/kube-rs/kube/commit/5abc4991d2151a179b6ca13fcb37fb6926b411b3"
         },
         "date": 1796118905680,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "init_listwatch - peak_bytes",
+            "value": 55194619,
+            "unit": "bytes"
+          },
+          {
+            "name": "init_listwatch - total_allocated",
+            "value": 76715088,
+            "unit": "bytes"
+          },
+          {
+            "name": "init_listwatch - alloc_count",
+            "value": 578023,
+            "unit": "allocations"
+          },
+          {
+            "name": "steady_state - peak_bytes",
+            "value": 71381202,
+            "unit": "bytes"
+          },
+          {
+            "name": "steady_state - total_allocated",
+            "value": 109519220,
+            "unit": "bytes"
+          },
+          {
+            "name": "steady_state - alloc_count",
+            "value": 799021,
+            "unit": "allocations"
+          },
+          {
+            "name": "relist - peak_bytes",
+            "value": 99797302,
+            "unit": "bytes"
+          },
+          {
+            "name": "relist - total_allocated",
+            "value": 174518628,
+            "unit": "bytes"
+          },
+          {
+            "name": "relist - alloc_count",
+            "value": 1189035,
+            "unit": "allocations"
+          },
+          {
+            "name": "init_without_modify - peak_bytes",
+            "value": 141298836,
+            "unit": "bytes"
+          },
+          {
+            "name": "init_without_modify - total_allocated",
+            "value": 205865000,
+            "unit": "bytes"
+          },
+          {
+            "name": "init_without_modify - alloc_count",
+            "value": 1298020,
+            "unit": "allocations"
+          },
+          {
+            "name": "init_with_modify - peak_bytes",
+            "value": 134853452,
+            "unit": "bytes"
+          },
+          {
+            "name": "init_with_modify - total_allocated",
+            "value": 162895000,
+            "unit": "bytes"
+          },
+          {
+            "name": "init_with_modify - alloc_count",
+            "value": 1058021,
+            "unit": "allocations"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "doxxx93@gmail.com",
+            "name": "doxxx",
+            "username": "doxxx93"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e4fac1b5d5d6c438ac7d8ba9d1ca4482d2a6c9f3",
+          "message": "Fix exec and attach hangs after the switch to simplex pipes (#2185)\n\n* Close exec output pipes on every exit and fix join() with untaken streams\n\nSince #2059 the stdout/stderr pipes are SimplexStream halves, which do\nnot close the pipe on drop. The message loop shut the writers down only\non its normal exit, so after an error, abort() or a drop of\nAttachedProcess a stdout reader never saw EOF. join() relied on dropping\nuntaken readers to unblock the task, which no longer works, bringing\nback the #1978 deadlock. join() also dropped the status receiver first,\nso a successful command returned Err(SendStatus).\n\nOwn the writers through a guard that shuts them down on drop, drain\nuntaken readers in join() instead of dropping them, and keep the status\nreceiver alive until the task ends. Document that dropping the stdin\nwriter does not send EOF; shutdown() does.\n\nSigned-off-by: doxxx93 <doxxx93@gmail.com>\n\n* Fix exec join() stdin close and cancellation, ignore unwanted status\n\njoin() shut stdin down even when stdin was not requested. On\nv4.channel.k8s.io that closes the whole connection, so output that had\nnot arrived yet was lost while join() returned Ok. Only close stdin when\nit was requested.\n\njoin() moved the task handle out before awaiting it, so dropping the\njoin() future (a timeout or select!) detached the task instead of\naborting it. Keep the handle in AttachedProcess while awaiting.\n\nA caller that took the status future and dropped it still got\nErr(SendStatus) for a successful command. The status is an optional\nnotification, so ignore the send failure.\n\nDocument that taken stdout/stderr readers must be read to the end and\nthat the stdin writer does not notice when the process ends.\n\nSigned-off-by: doxxx93 <doxxx93@gmail.com>\n\n* Shut down exec stdin explicitly in pod_cp and pod_shell examples\n\nDropping the stdin writer does not send EOF. pod_shell left the remote\nsh waiting after local EOF, and pod_cp dropped the AttachedProcess right\nafter writing, which aborts the transfer. Shut stdin down and, in\npod_cp, join() before moving on.\n\nSigned-off-by: doxxx93 <doxxx93@gmail.com>\n\n---------\n\nSigned-off-by: doxxx93 <doxxx93@gmail.com>\nCo-authored-by: Eirik A <sszynrae@gmail.com>",
+          "timestamp": "2026-12-01T10:28:57Z",
+          "tree_id": "8d46c38065c1d28e49f42b3379104685bb24300b",
+          "url": "https://github.com/kube-rs/kube/commit/e4fac1b5d5d6c438ac7d8ba9d1ca4482d2a6c9f3"
+        },
+        "date": 1796120990037,
         "tool": "customSmallerIsBetter",
         "benches": [
           {
