@@ -9,6 +9,7 @@ use kube::{
     Client,
     api::{Api, AttachParams, DeleteParams, PostParams, ResourceExt, WatchEvent, WatchParams},
 };
+use tokio::io::AsyncWriteExt;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -67,6 +68,8 @@ async fn main() -> anyhow::Result<()> {
     // pipe current stdin to the stdin writer from ws
     tokio::spawn(async move {
         tokio::io::copy(&mut stdin, &mut stdin_writer).await.unwrap();
+        // Dropping the writer does not close stdin; shut it down so sh sees EOF.
+        stdin_writer.shutdown().await.unwrap();
     });
     // pipe stdout from ws to current stdout
     tokio::spawn(async move {
