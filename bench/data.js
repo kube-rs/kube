@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796225215385,
+  "lastUpdate": 1796229770732,
   "repoUrl": "https://github.com/kube-rs/kube",
   "entries": {
     "Benchmark": [
@@ -13091,6 +13091,105 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/kube-rs/kube/commit/2b3ca6ccb273be6736067db2b29d18b3aa5aec55"
         },
         "date": 1796225214353,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "init_listwatch - peak_bytes",
+            "value": 55194619,
+            "unit": "bytes"
+          },
+          {
+            "name": "init_listwatch - total_allocated",
+            "value": 76715088,
+            "unit": "bytes"
+          },
+          {
+            "name": "init_listwatch - alloc_count",
+            "value": 578023,
+            "unit": "allocations"
+          },
+          {
+            "name": "steady_state - peak_bytes",
+            "value": 71381202,
+            "unit": "bytes"
+          },
+          {
+            "name": "steady_state - total_allocated",
+            "value": 109519220,
+            "unit": "bytes"
+          },
+          {
+            "name": "steady_state - alloc_count",
+            "value": 799021,
+            "unit": "allocations"
+          },
+          {
+            "name": "relist - peak_bytes",
+            "value": 99797302,
+            "unit": "bytes"
+          },
+          {
+            "name": "relist - total_allocated",
+            "value": 174518628,
+            "unit": "bytes"
+          },
+          {
+            "name": "relist - alloc_count",
+            "value": 1189035,
+            "unit": "allocations"
+          },
+          {
+            "name": "init_without_modify - peak_bytes",
+            "value": 141298836,
+            "unit": "bytes"
+          },
+          {
+            "name": "init_without_modify - total_allocated",
+            "value": 205865000,
+            "unit": "bytes"
+          },
+          {
+            "name": "init_without_modify - alloc_count",
+            "value": 1298020,
+            "unit": "allocations"
+          },
+          {
+            "name": "init_with_modify - peak_bytes",
+            "value": 134853452,
+            "unit": "bytes"
+          },
+          {
+            "name": "init_with_modify - total_allocated",
+            "value": 162895000,
+            "unit": "bytes"
+          },
+          {
+            "name": "init_with_modify - alloc_count",
+            "value": 1058021,
+            "unit": "allocations"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "doxxx93@gmail.com",
+            "name": "doxxx",
+            "username": "doxxx93"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "21fde4bc6564ae41a7575c7c3c91eaaaac5ccf5b",
+          "message": "Forward all ListParams query parameters in delete_collection (#2186)\n\n* Forward all ListParams query parameters in delete_collection\n\nRequest::delete_collection only sent fieldSelector and labelSelector,\nso limit, continue, resourceVersion and resourceVersionMatch were\ndropped and the apiserver deleted every matching object. Validate and\npopulate the query the same way as Request::list, which matches\nclient-go sending the full ListOptions.\n\nSigned-off-by: doxxx93 <doxxx93@gmail.com>\n\n* Ignore empty continue token when building list query\n\nListParams::populate_qp treated continue_token(\"\") as a token, so it\nsent only continue= and dropped resourceVersion/resourceVersionMatch.\nThe apiserver treats an empty continue as unset, so an Exact list or\ndelete_collection lost its snapshot. Only a non-empty token now takes\nprecedence over the version parameters.\n\nSigned-off-by: doxxx93 <doxxx93@gmail.com>\n\n---------\n\nSigned-off-by: doxxx93 <doxxx93@gmail.com>",
+          "timestamp": "2026-12-02T16:41:49Z",
+          "tree_id": "0e23a01e35f2744495a3838e02c253eaf8f42d7d",
+          "url": "https://github.com/kube-rs/kube/commit/21fde4bc6564ae41a7575c7c3c91eaaaac5ccf5b"
+        },
+        "date": 1796229769315,
         "tool": "customSmallerIsBetter",
         "benches": [
           {
