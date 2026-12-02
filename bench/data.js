@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796120991418,
+  "lastUpdate": 1796225215385,
   "repoUrl": "https://github.com/kube-rs/kube",
   "entries": {
     "Benchmark": [
@@ -12992,6 +12992,105 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/kube-rs/kube/commit/e4fac1b5d5d6c438ac7d8ba9d1ca4482d2a6c9f3"
         },
         "date": 1796120990037,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "init_listwatch - peak_bytes",
+            "value": 55194619,
+            "unit": "bytes"
+          },
+          {
+            "name": "init_listwatch - total_allocated",
+            "value": 76715088,
+            "unit": "bytes"
+          },
+          {
+            "name": "init_listwatch - alloc_count",
+            "value": 578023,
+            "unit": "allocations"
+          },
+          {
+            "name": "steady_state - peak_bytes",
+            "value": 71381202,
+            "unit": "bytes"
+          },
+          {
+            "name": "steady_state - total_allocated",
+            "value": 109519220,
+            "unit": "bytes"
+          },
+          {
+            "name": "steady_state - alloc_count",
+            "value": 799021,
+            "unit": "allocations"
+          },
+          {
+            "name": "relist - peak_bytes",
+            "value": 99797302,
+            "unit": "bytes"
+          },
+          {
+            "name": "relist - total_allocated",
+            "value": 174518628,
+            "unit": "bytes"
+          },
+          {
+            "name": "relist - alloc_count",
+            "value": 1189035,
+            "unit": "allocations"
+          },
+          {
+            "name": "init_without_modify - peak_bytes",
+            "value": 141298836,
+            "unit": "bytes"
+          },
+          {
+            "name": "init_without_modify - total_allocated",
+            "value": 205865000,
+            "unit": "bytes"
+          },
+          {
+            "name": "init_without_modify - alloc_count",
+            "value": 1298020,
+            "unit": "allocations"
+          },
+          {
+            "name": "init_with_modify - peak_bytes",
+            "value": 134853452,
+            "unit": "bytes"
+          },
+          {
+            "name": "init_with_modify - total_allocated",
+            "value": 162895000,
+            "unit": "bytes"
+          },
+          {
+            "name": "init_with_modify - alloc_count",
+            "value": 1058021,
+            "unit": "allocations"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "pan93412@gmail.com",
+            "name": "Yi-Jyun Pan",
+            "username": "pan93412"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2b3ca6ccb273be6736067db2b29d18b3aa5aec55",
+          "message": "core: validate and encode object name properly (#2179)\n\n* core: validate and encode properly\n\nSigned-off-by: Yi-Jyun Pan <me@pan93.com>\n\n* core: don't encode subresource name\n\nSigned-off-by: Yi-Jyun Pan <me@pan93.com>\n\n---------\n\nSigned-off-by: Yi-Jyun Pan <me@pan93.com>",
+          "timestamp": "2026-12-02T15:25:51Z",
+          "tree_id": "5ef0b479eaba84b2393a75c1553848f14a65fd17",
+          "url": "https://github.com/kube-rs/kube/commit/2b3ca6ccb273be6736067db2b29d18b3aa5aec55"
+        },
+        "date": 1796225214353,
         "tool": "customSmallerIsBetter",
         "benches": [
           {
