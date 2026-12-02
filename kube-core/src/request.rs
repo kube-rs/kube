@@ -126,12 +126,8 @@ impl Request {
     ) -> Result<http::Request<Vec<u8>>, Error> {
         let target = format!("{}?", self.url_path);
         let mut qp = form_urlencoded::Serializer::new(target);
-        if let Some(fields) = &lp.field_selector {
-            qp.append_pair("fieldSelector", fields);
-        }
-        if let Some(labels) = &lp.label_selector {
-            qp.append_pair("labelSelector", labels);
-        }
+        lp.validate()?;
+        lp.populate_qp(&mut qp);
         let urlstr = qp.finish();
 
         let data = if dp.is_default() {
@@ -762,6 +758,58 @@ mod test {
     }
 
     #[test]
+    fn delete_collection_paged() {
+        let url = corev1::Pod::url_path(&(), Some("ns"));
+        let dp = DeleteParams::default();
+        let lp = ListParams::default().labels("app=x").limit(100);
+        let req = Request::new(url.clone()).delete_collection(&dp, &lp).unwrap();
+        assert_eq!(req.uri().query().unwrap(), "&labelSelector=app%3Dx&limit=100");
+
+        let lp = lp.continue_token("abc");
+        let req = Request::new(url).delete_collection(&dp, &lp).unwrap();
+        assert_eq!(
+            req.uri().query().unwrap(),
+            "&labelSelector=app%3Dx&limit=100&continue=abc"
+        );
+    }
+
+    #[test]
+    fn delete_collection_exact_match() {
+        let url = corev1::Pod::url_path(&(), Some("ns"));
+        let dp = DeleteParams::default();
+        let lp = ListParams::default().at("500").matching(VersionMatch::Exact);
+        let req = Request::new(url).delete_collection(&dp, &lp).unwrap();
+        assert_eq!(
+            req.uri().query().unwrap(),
+            "&resourceVersion=500&resourceVersionMatch=Exact"
+        );
+    }
+
+    #[test]
+    fn delete_collection_empty_continue_keeps_resource_version() {
+        let url = corev1::Pod::url_path(&(), Some("ns"));
+        let dp = DeleteParams::default();
+        let lp = ListParams::default()
+            .at("500")
+            .matching(VersionMatch::Exact)
+            .continue_token("");
+        let req = Request::new(url).delete_collection(&dp, &lp).unwrap();
+        assert_eq!(
+            req.uri().query().unwrap(),
+            "&resourceVersion=500&resourceVersionMatch=Exact"
+        );
+    }
+
+    #[test]
+    fn delete_collection_invalid_resource_version_combination() {
+        let url = corev1::Pod::url_path(&(), Some("ns"));
+        let dp = DeleteParams::default();
+        let lp = ListParams::default().at("0").matching(VersionMatch::Exact);
+        let err = Request::new(url).delete_collection(&dp, &lp).unwrap_err();
+        assert!(format!("{err}").contains("non-zero resource_version is required when using an Exact match"));
+    }
+
+    #[test]
     fn namespace_path() {
         let url = corev1::Namespace::url_path(&(), None);
         let gp = ListParams::default();
@@ -947,6 +995,21 @@ mod test {
             .matching(VersionMatch::Exact);
         let req = Request::new(url).list(&gp).unwrap();
         assert_eq!(req.uri().query().unwrap(), "&limit=50&continue=1234");
+    }
+
+    #[test]
+    fn list_empty_continue_keeps_resource_version() {
+        let url = corev1::Pod::url_path(&(), Some("ns"));
+        let gp = ListParams::default()
+            .limit(50)
+            .continue_token("")
+            .at("9999")
+            .matching(VersionMatch::Exact);
+        let req = Request::new(url).list(&gp).unwrap();
+        assert_eq!(
+            req.uri().query().unwrap(),
+            "&limit=50&resourceVersion=9999&resourceVersionMatch=Exact"
+        );
     }
 
     #[test]

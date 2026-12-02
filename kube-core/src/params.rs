@@ -105,7 +105,8 @@ impl ListParams {
         if let Some(limit) = &self.limit {
             qp.append_pair("limit", &limit.to_string());
         }
-        if let Some(continue_token) = &self.continue_token {
+        // An empty continue token is unset for the apiserver, so it must not suppress resourceVersion
+        if let Some(continue_token) = self.continue_token.as_deref().filter(|t| !t.is_empty()) {
             qp.append_pair("continue", continue_token);
         } else if let Some(rv) = &self.resource_version
             && (rv != "0" || self.limit.is_none())
