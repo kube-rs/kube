@@ -560,31 +560,40 @@ mod tests {
     async fn scheduler_should_release_held_message_with_soonest_version() {
         pause();
 
-        let now = Instant::now();
-        let (mut sched_tx, sched_rx) = mpsc::unbounded::<ScheduleRequest<SingletonMessage>>();
-        let mut scheduler = pin!(scheduler(sched_rx));
-        for (payload, run_at) in [
-            (1, now + Duration::from_secs(10)),
-            (2, now + Duration::from_secs(2)),
-        ] {
-            sched_tx
-                .send(ScheduleRequest {
-                    message: SingletonMessage(payload),
-                    run_at,
-                })
-                .await
-                .unwrap();
+        // `hold()` and a refusing `hold_unless` move expired messages into pending separately
+        for use_hold in [true, false] {
+            let now = Instant::now();
+            let (mut sched_tx, sched_rx) = mpsc::unbounded::<ScheduleRequest<SingletonMessage>>();
+            let mut scheduler = pin!(scheduler(sched_rx));
+            for (payload, run_at) in [
+                (1, now + Duration::from_secs(10)),
+                (2, now + Duration::from_secs(2)),
+            ] {
+                sched_tx
+                    .send(ScheduleRequest {
+                        message: SingletonMessage(payload),
+                        run_at,
+                    })
+                    .await
+                    .unwrap();
+            }
+            for _ in 0..2 {
+                // The second poll moves the expired message into pending
+                if use_hold {
+                    assert!(poll!(scheduler.as_mut().hold().next()).is_pending());
+                } else {
+                    assert!(poll!(scheduler.as_mut().hold_unless(|_| false).next()).is_pending());
+                }
+                advance(Duration::from_secs(3)).await;
+            }
+            assert_eq!(
+                unwrap_poll(poll!(scheduler.as_mut().hold_unless(|_| true).next()))
+                    .unwrap()
+                    .0,
+                2,
+                "use_hold: {use_hold}"
+            );
         }
-        assert!(poll!(scheduler.as_mut().hold().next()).is_pending());
-        advance(Duration::from_secs(3)).await;
-        // Expires while held, so it goes through `hold`'s path into pending
-        assert!(poll!(scheduler.as_mut().hold().next()).is_pending());
-        assert_eq!(
-            unwrap_poll(poll!(scheduler.as_mut().hold_unless(|_| true).next()))
-                .unwrap()
-                .0,
-            2
-        );
     }
 
     #[tokio::test]
@@ -616,10 +625,20 @@ mod tests {
             .await
             .unwrap();
         assert!(poll!(scheduler.as_mut().hold().next()).is_pending());
+        // A message that is due but not pending yet waits behind the pending ones
+        sched_tx
+            .send(ScheduleRequest {
+                message: 10,
+                run_at: now,
+            })
+            .await
+            .unwrap();
+        // A pending message that can't be taken (such as one that is still running) doesn't block the rest
+        released.push(unwrap_poll(poll!(scheduler.as_mut().hold_unless(|msg| *msg != 1).next())).unwrap());
         for _ in 0..10 {
             released.push(unwrap_poll(poll!(scheduler.as_mut().hold_unless(|_| true).next())).unwrap());
         }
-        assert_eq!(released, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0]);
+        assert_eq!(released, [0, 2, 1, 3, 4, 5, 6, 7, 8, 9, 0, 10]);
     }
 
     #[tokio::test]
