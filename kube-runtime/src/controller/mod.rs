@@ -1679,4 +1679,31 @@ mod tests {
         .expect("applier cleanup timeout expired, individual reconciler likely deadlocked?")
         .unwrap();
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn applier_must_not_starve_other_store_waiters() {
+        let (store_rx, mut store_tx) = reflector::store::<ConfigMap>();
+        let waiter = tokio::spawn({
+            let store = store_rx.clone();
+            async move { store.wait_until_ready().await }
+        });
+        let (_queue_tx, queue_rx) = futures::channel::mpsc::unbounded::<ObjectRef<ConfigMap>>();
+        let applier = applier(
+            |_obj, _| Box::pin(async move { Ok(Action::await_change()) }),
+            |_: Arc<ConfigMap>, _: &Infallible, _| Action::await_change(),
+            Arc::new(()),
+            store_rx,
+            queue_rx.map(Result::<_, Infallible>::Ok),
+            Config::default(),
+        );
+        let running = tokio::spawn(applier.for_each(|_| async {}));
+        tokio::task::yield_now().await;
+        store_tx.apply_watcher_event(&watcher::Event::InitDone);
+        let woken = timeout(Duration::from_secs(1), waiter).await;
+        assert!(
+            woken.is_ok(),
+            "the store's waiter wasn't woken while the applier ran"
+        );
+        running.abort();
+    }
 }
