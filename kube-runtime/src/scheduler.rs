@@ -4,7 +4,7 @@ use futures::{Stream, StreamExt, stream::Fuse};
 use hashbrown::{HashMap, hash_map::RawEntryMut};
 use pin_project::pin_project;
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     hash::Hash,
     pin::Pin,
     task::{Context, Poll},
@@ -47,7 +47,15 @@ pub struct Scheduler<T, R> {
     /// `scheduled` is considered to hold the "canonical" representation of the message.
     scheduled: HashMap<T, ScheduledEntry>,
     /// Messages that are scheduled to have happened, but have been held using `hold_unless`.
+    ///
+    /// Only used for membership checks, so it holds the copies that came out of `queue`.
+    /// See `pending_order` for the canonical messages and the order they are released in.
     pending: HashSet<T>,
+    /// The canonical messages in `pending`, in the order they became pending.
+    ///
+    /// `hold_unless` takes the oldest takeable message first, so that a consumer that is
+    /// constantly at capacity cannot starve messages that happen to hash late.
+    pending_order: VecDeque<T>,
     /// Incoming queue of scheduling requests.
     #[pin]
     requests: Fuse<R>,
@@ -65,6 +73,7 @@ impl<T, R: Stream> Scheduler<T, R> {
             queue: DelayQueue::new(),
             scheduled: HashMap::new(),
             pending: HashSet::new(),
+            pending_order: VecDeque::new(),
             requests: requests.fuse(),
             debounce,
         }
@@ -117,21 +126,23 @@ impl<T: Hash + Eq + Clone, R> SchedulerProj<'_, T, R> {
         cx: &mut Context<'_>,
         can_take_message: impl Fn(&T) -> bool,
     ) -> Poll<T> {
-        if let Some(msg) = self.pending.iter().find(|msg| can_take_message(*msg)).cloned() {
-            return Poll::Ready(self.pending.take(&msg).unwrap());
+        if let Some(i) = self.pending_order.iter().position(&can_take_message) {
+            let msg = self.pending_order.remove(i).unwrap();
+            self.pending.remove(&msg);
+            return Poll::Ready(msg);
         }
 
         loop {
             match self.queue.poll_expired(cx) {
                 Poll::Ready(Some(msg)) => {
-                    let msg = msg.into_inner();
-                    let (msg, _) = self.scheduled.remove_entry(&msg).expect(
+                    let queued_msg = msg.into_inner();
+                    let (msg, _) = self.scheduled.remove_entry(&queued_msg).expect(
                         "Expired message was popped from the Scheduler queue, but was not in the metadata map",
                     );
                     if can_take_message(&msg) {
                         break Poll::Ready(msg);
                     }
-                    self.pending.insert(msg);
+                    self.push_pending(msg, queued_msg);
                 }
                 Poll::Ready(None) | Poll::Pending => break Poll::Pending,
             }
@@ -141,12 +152,18 @@ impl<T: Hash + Eq + Clone, R> SchedulerProj<'_, T, R> {
     /// Attempt to retrieve a message from queue and mark it as pending.
     pub fn pop_queue_message_into_pending(&mut self, cx: &mut Context<'_>) {
         while let Poll::Ready(Some(msg)) = self.queue.poll_expired(cx) {
-            let msg = msg.into_inner();
-            self.scheduled.remove_entry(&msg).expect(
+            let queued_msg = msg.into_inner();
+            let (msg, _) = self.scheduled.remove_entry(&queued_msg).expect(
                 "Expired message was popped from the Scheduler queue, but was not in the metadata map",
             );
-            self.pending.insert(msg);
+            self.push_pending(msg, queued_msg);
         }
+    }
+
+    /// `msg` is the canonical message from `scheduled`, `queued_msg` is its copy from `queue`.
+    fn push_pending(&mut self, msg: T, queued_msg: T) {
+        self.pending_order.push_back(msg);
+        self.pending.insert(queued_msg);
     }
 }
 
@@ -307,6 +324,7 @@ mod tests {
     use super::{ScheduleRequest, debounced_scheduler, scheduler};
     use educe::Educe;
     use futures::{FutureExt, SinkExt, StreamExt, channel::mpsc, future, poll, stream};
+    use rstest::rstest;
     use std::{pin::pin, task::Poll};
     use tokio::time::{Duration, Instant, advance, pause, sleep};
 
@@ -537,6 +555,95 @@ mod tests {
             .on_complete(sleep(Duration::from_secs(5))),
         );
         assert_eq!(scheduler.map(|msg| msg.0).collect::<Vec<_>>().await, vec![1]);
+    }
+
+    // `hold()` and a refusing `hold_unless` move expired messages into pending separately
+    #[rstest]
+    #[case::hold(true)]
+    #[case::refusing_hold_unless(false)]
+    #[tokio::test]
+    async fn scheduler_should_release_held_message_with_soonest_version(#[case] use_hold: bool) {
+        pause();
+
+        let now = Instant::now();
+        let (mut sched_tx, sched_rx) = mpsc::unbounded::<ScheduleRequest<SingletonMessage>>();
+        let mut scheduler = pin!(scheduler(sched_rx));
+        for (payload, run_at) in [
+            (1, now + Duration::from_secs(10)),
+            (2, now + Duration::from_secs(2)),
+        ] {
+            sched_tx
+                .send(ScheduleRequest {
+                    message: SingletonMessage(payload),
+                    run_at,
+                })
+                .await
+                .unwrap();
+        }
+        for _ in 0..2 {
+            // The second poll moves the expired message into pending
+            if use_hold {
+                assert!(poll!(scheduler.as_mut().hold().next()).is_pending());
+            } else {
+                assert!(poll!(scheduler.as_mut().hold_unless(|_| false).next()).is_pending());
+            }
+            advance(Duration::from_secs(3)).await;
+        }
+        assert_eq!(
+            unwrap_poll(poll!(scheduler.as_mut().hold_unless(|_| true).next()))
+                .unwrap()
+                .0,
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn scheduler_should_release_held_messages_oldest_first() {
+        pause();
+
+        let now = Instant::now();
+        let (mut sched_tx, sched_rx) = mpsc::unbounded::<ScheduleRequest<u8>>();
+        let mut scheduler = pin!(scheduler(sched_rx));
+        for msg in 0..10 {
+            sched_tx
+                .send(ScheduleRequest {
+                    message: msg,
+                    run_at: now + Duration::from_secs(u64::from(msg) + 1),
+                })
+                .await
+                .unwrap();
+        }
+        assert!(poll!(scheduler.as_mut().hold().next()).is_pending());
+        advance(Duration::from_secs(20)).await;
+        assert!(poll!(scheduler.as_mut().hold().next()).is_pending());
+        assert_eq!(
+            unwrap_poll(poll!(scheduler.as_mut().hold_unless(|_| true).next())),
+            Some(0)
+        );
+        // 0 is requeued while 1..=9 are pending, so it goes to the back of the line
+        sched_tx
+            .send(ScheduleRequest {
+                message: 0,
+                run_at: now,
+            })
+            .await
+            .unwrap();
+        assert!(poll!(scheduler.as_mut().hold().next()).is_pending());
+        // A message that is due but not pending yet waits behind the pending ones
+        sched_tx
+            .send(ScheduleRequest {
+                message: 10,
+                run_at: now,
+            })
+            .await
+            .unwrap();
+        // A pending message that can't be taken (such as one that is still running) doesn't block the rest
+        let mut released =
+            vec![unwrap_poll(poll!(scheduler.as_mut().hold_unless(|msg| *msg != 1).next())).unwrap()];
+        for _ in 0..10 {
+            released.push(unwrap_poll(poll!(scheduler.as_mut().hold_unless(|_| true).next())).unwrap());
+        }
+        assert_eq!(released, [2, 1, 3, 4, 5, 6, 7, 8, 9, 0, 10]);
     }
 
     #[tokio::test]

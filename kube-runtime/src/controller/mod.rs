@@ -130,7 +130,9 @@ impl Action {
 ///
 /// NOTE: The reason is ignored for comparison purposes. This means that, for example,
 /// an object can only occupy one scheduler slot, even if it has been scheduled for multiple reasons.
-/// In this case, only *the first* reason is stored.
+/// In this case, the stored reason is the one from the request that set the scheduled time:
+/// a new request replaces it if it is due no later than that time, and is dropped otherwise.
+/// Requests for an object that is already due and waiting to start are dropped.
 #[derive(Educe)]
 #[educe(
     Debug(bound("K::DynamicType: Debug")),
