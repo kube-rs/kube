@@ -3,14 +3,19 @@
 # Dependencies: https://kube.rs/tools
 # Process: https://kube.rs/release-process/
 #
-# 0. (optional) cargo release minor --workspace ; verify readme + changelog bumped; then git reset --hard
+# 0. (optional)
+# - cargo release minor --workspace
+# - cargo publish --workspace --dry-run --features k8s-openapi/latest
+# - verify readme + changelog bumped; then git reset --hard
 # 1. cargo release minor --workspace --execute --no-publish
+# Verify the consolidated commit and signed tag got pushed without v prefix.
 #
 # In the event of failures:
-# - on partial cargo publish failures with unexpected build errors; yank partials and fix issues in a PR before retrying
-# - on cargo-release issues waiting for crates.io: resume publish in given order manually, cd into next dirs and publish in sequence with cargo publish --features=k8s-openapi/latest
-# - after publish; check consolidated commit, amend if needed, then create a manual signed tag without v prefix
-# 2. After publishing the release run ./scripts/release-afterdoc.sh VERSION
+# - if it happens locally, address issues in crate configuration that cause dry run errors.
+# - if it happens on ci (publish.yml), try re-running the failed run
+# - if failed run doesn't work it, resume locally (in given publish order) with fixes for now (cd into next dirs and publish in sequence with cargo publish --features=k8s-openapi/latest)
+#
+# 2. After publish workflow succeeded, and the release has been published, import the notes to changelog via; ./scripts/release-afterdoc.sh VERSION
 
 # Reference
 # https://github.com/crate-ci/cargo-release/blob/master/docs/reference.md
