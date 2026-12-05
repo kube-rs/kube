@@ -37,7 +37,7 @@ jobs:
           tool: cargo-release@1.1.7
       - uses: rust-lang/crates-io-auth-action@v1
         id: auth
-      # checkout on tag event is the requested tag in detatched head so cargo publish only tries that given version
+      # checkout on tag event is the requested tag in detached head so cargo publish only tries that given version
       # should be retry safe on partial publishes due to check in cargo-release;
       # https://github.com/crate-ci/cargo-release/blob/3afb8eb3c0f8cd6424830424c7c8198ad47bde71/src/steps/publish.rs#L92-L106
       - name: Publish
