@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796411720946,
+  "lastUpdate": 1796464293830,
   "repoUrl": "https://github.com/kube-rs/kube",
   "entries": {
     "Benchmark": [
@@ -13487,6 +13487,105 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/kube-rs/kube/commit/ca441a45717c0280f642125b702bbe9c5d50cdc0"
         },
         "date": 1796411719537,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "init_listwatch - peak_bytes",
+            "value": 55194723,
+            "unit": "bytes"
+          },
+          {
+            "name": "init_listwatch - total_allocated",
+            "value": 76715192,
+            "unit": "bytes"
+          },
+          {
+            "name": "init_listwatch - alloc_count",
+            "value": 578025,
+            "unit": "allocations"
+          },
+          {
+            "name": "steady_state - peak_bytes",
+            "value": 71381306,
+            "unit": "bytes"
+          },
+          {
+            "name": "steady_state - total_allocated",
+            "value": 109519324,
+            "unit": "bytes"
+          },
+          {
+            "name": "steady_state - alloc_count",
+            "value": 799023,
+            "unit": "allocations"
+          },
+          {
+            "name": "relist - peak_bytes",
+            "value": 99797406,
+            "unit": "bytes"
+          },
+          {
+            "name": "relist - total_allocated",
+            "value": 174518732,
+            "unit": "bytes"
+          },
+          {
+            "name": "relist - alloc_count",
+            "value": 1189037,
+            "unit": "allocations"
+          },
+          {
+            "name": "init_without_modify - peak_bytes",
+            "value": 141298940,
+            "unit": "bytes"
+          },
+          {
+            "name": "init_without_modify - total_allocated",
+            "value": 205865104,
+            "unit": "bytes"
+          },
+          {
+            "name": "init_without_modify - alloc_count",
+            "value": 1298022,
+            "unit": "allocations"
+          },
+          {
+            "name": "init_with_modify - peak_bytes",
+            "value": 134853556,
+            "unit": "bytes"
+          },
+          {
+            "name": "init_with_modify - total_allocated",
+            "value": 162895104,
+            "unit": "bytes"
+          },
+          {
+            "name": "init_with_modify - alloc_count",
+            "value": 1058023,
+            "unit": "allocations"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "doxxx93@gmail.com",
+            "name": "doxxx",
+            "username": "doxxx93"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2edfb04c2302f0843d3608938252c86bf4e700d8",
+          "message": "Release pending scheduler items in FIFO order (#2173)\n\n* Release pending scheduler items in FIFO order\n\nWith a concurrency limit and sustained load, held messages were picked\nin HashSet iteration order, so keys in early buckets were picked again\nand again while others never ran. Keep the canonical pending messages\nin a VecDeque and take the oldest takeable one, like client-go's\nworkqueue. The HashSet now only holds the queue's copies for lookups.\n\nThis also fixes hold() keeping the queue's copy instead of the\ncanonical message from `scheduled`, which released an older version of\na message that had been replaced by an earlier request.\n\nSigned-off-by: doxxx93 <doxxx93@gmail.com>\n\n* Test scheduler release order directly\n\nReplace the timing-based runner test with a scheduler test that checks\nthe order held messages are released in, including a requeued message\ngoing to the back of the line. On main the requeued key is released\nagain first.\n\nDrop the lossy Clone test, which guarded a property main already had.\n\nSigned-off-by: doxxx93 <doxxx93@gmail.com>\n\n* Cover more pending paths in scheduler tests\n\nRun the soonest-version test through both ways a message becomes\npending: hold(), and hold_unless with a predicate that refuses it.\n\nExtend the release-order test so that a refused message at the front\nof pending does not block the ones behind it, and a message that is\ndue but not pending yet waits behind the pending ones.\n\nEach of these survived a mutation before (swapped push_pending\narguments, checking only the front, checking the queue first).\n\nSigned-off-by: doxxx93 <doxxx93@gmail.com>\n\n* Describe which reason a merged ReconcileRequest keeps\n\n\"Only the first reason is stored\" was not what the scheduler does: a\nrequest that is due no later than the scheduled one replaces it,\nreason included, and requests for an already pending object are\ndropped.\n\nSigned-off-by: doxxx93 <doxxx93@gmail.com>\n\n* Split scheduler test cases with rstest\n\nRun the hold() and refusing hold_unless() paths as separate rstest cases, and assert the first release on its own so the expected order only lists what comes after the requeue.\n\nSigned-off-by: doxxx93 <doxxx93@gmail.com>\n\n---------\n\nSigned-off-by: doxxx93 <doxxx93@gmail.com>\nCo-authored-by: Eirik A <sszynrae@gmail.com>",
+          "timestamp": "2026-12-05T09:50:01Z",
+          "tree_id": "0ff35469e1beace4bb0cae5a95314bc4a4ea8509",
+          "url": "https://github.com/kube-rs/kube/commit/2edfb04c2302f0843d3608938252c86bf4e700d8"
+        },
+        "date": 1796464292541,
         "tool": "customSmallerIsBetter",
         "benches": [
           {
