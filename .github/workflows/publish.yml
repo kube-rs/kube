@@ -18,7 +18,21 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  dry-run:
+    runs-on: ubuntu-latest
+    if: ${{ github.repository_owner == 'kube-rs' }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Publish dry-run
+        run: cargo publish --workspace --dry-run --features k8s-openapi/latest
+
   publish:
+    needs: dry-run
     runs-on: ubuntu-latest
     if: ${{ github.repository_owner == 'kube-rs' }}
     # repo environment configured in repo setting and crate settings
@@ -41,7 +55,7 @@ jobs:
       # should be retry safe on partial publishes due to check in cargo-release;
       # https://github.com/crate-ci/cargo-release/blob/3afb8eb3c0f8cd6424830424c7c8198ad47bde71/src/steps/publish.rs#L92-L106
       - name: Publish
-        run: cargo release publish --workspace --execute --no-confirm --allow-branch HEAD
+        run: cargo release publish --workspace --execute --no-confirm --no-verify --allow-branch HEAD
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
           PUBLISH_GRACE_SLEEP: 20
