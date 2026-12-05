@@ -10,7 +10,11 @@ use futures::{Stream, StreamExt, stream::BoxStream};
 use kube_client::{
     Api, Error as ClientErr,
     api::{ListParams, Resource, ResourceExt, VersionMatch, WatchEvent, WatchParams},
-    core::{ObjectList, Selector, metadata::PartialObjectMeta},
+    core::{
+        ObjectList, Selector,
+        metadata::PartialObjectMeta,
+        params::{Complete, ShardSelector},
+    },
     error::Status,
 };
 use serde::de::DeserializeOwned;
@@ -257,6 +261,18 @@ pub struct Config {
     /// Defaults to everything if `None`.
     pub field_selector: Option<String>,
 
+    /// Restrict all list and watch requests to the selected shards.
+    ///
+    /// Applies to pagination, streaming initialization, resumed watches, and relists.
+    /// Defaults to no shard restriction.
+    ///
+    /// Requires the apiserver's `ShardedListAndWatch` feature gate. If disabled,
+    /// the server silently ignores this selector and every replica receives all
+    /// matching objects, potentially reconciling the same objects.
+    /// This option does not detect or enforce server support.
+    /// See the [sharding guidance](https://kube.rs/controllers/scaling/#sharding).
+    pub shard_selector: Option<ShardSelector<Complete>>,
+
     /// Timeout for the watch call.
     ///
     /// This limits the duration of the call, regardless of any activity or inactivity.
@@ -307,6 +323,7 @@ impl Default for Config {
             bookmarks: true,
             label_selector: None,
             field_selector: None,
+            shard_selector: None,
             timeout: None,
             list_semantic: ListSemantic::default(),
             // same default page size limit as client-go
@@ -327,6 +344,16 @@ impl Default for Config {
 ///     .labels("kubernetes.io/lifecycle=spot");
 /// ```
 impl Config {
+    /// Configure the shard selector for all list and watch requests.
+    ///
+    /// See [`Self::shard_selector`] for the feature gate requirements and the
+    /// risk of duplicate reconciliation when the server ignores the selector.
+    #[must_use]
+    pub fn shard_selector(mut self, selector: ShardSelector<Complete>) -> Self {
+        self.shard_selector = Some(selector);
+        self
+    }
+
     /// Configure the timeout for watch calls
     ///
     /// This limits the duration of the call, regardless of any activity or inactivity.
@@ -435,6 +462,7 @@ impl Config {
         ListParams {
             label_selector: self.label_selector.clone(),
             field_selector: self.field_selector.clone(),
+            shard_selector: self.shard_selector.clone(),
             version_match,
             resource_version,
             // The watcher handles pagination internally.
@@ -453,6 +481,7 @@ impl Config {
             bookmarks: self.bookmarks,
             send_initial_events: phase == WatchPhase::Initial
                 && self.initial_list_strategy == InitialListStrategy::StreamingList,
+            shard_selector: self.shard_selector.clone(),
         }
     }
 }
@@ -1095,7 +1124,7 @@ mod tests {
         },
     };
 
-    use super::stub_watcher::ResultPage;
+    use super::{ShardSelector, stub_watcher::ResultPage};
 
     fn config_map(name: &str, resource_version: &str) -> ConfigMap {
         ConfigMap {
@@ -1201,7 +1230,13 @@ mod tests {
             .timeout(1)
             .streaming_lists()
             .labels("app=test")
-            .fields("metadata.name!=ignored");
+            .fields("metadata.name!=ignored")
+            .shard_selector(
+                ShardSelector::new(kube_client::core::params::ShardFieldSelector::UID)
+                    .range(0..(1_u128 << 63))
+                    .unwrap(),
+            );
+        let expected_shard = config.shard_selector.clone();
         // NOTE(juf): The stream which is returned here is not the same stream that an individual `watch` result produces.
         // That stream is wrapped and hidden behind the inner state [`kube_runtime::watcher::State`] of the watcher implementation.
         let mut stream = std::pin::pin!(watcher_inner(api.clone(), config));
@@ -1249,6 +1284,7 @@ mod tests {
                     Some("metadata.name!=ignored")
                 );
                 assert!(initial_params.send_initial_events);
+                assert_eq!(initial_params.shard_selector, expected_shard);
 
                 for (watch_params, watch_version) in [
                     (resumed_params, resumed_version),
@@ -1261,6 +1297,7 @@ mod tests {
                         Some("metadata.name!=ignored")
                     );
                     assert!(!watch_params.send_initial_events);
+                    assert_eq!(watch_params.shard_selector, expected_shard);
                 }
             }
             _ => panic!("unexpected API call sequence {records:?}"),
@@ -1533,7 +1570,12 @@ mod tests {
         let config = Config::default()
             .page_size(1)
             .labels("app=test")
-            .fields("metadata.name!=ignored");
+            .fields("metadata.name!=ignored")
+            .shard_selector(
+                ShardSelector::new(kube_client::core::params::ShardFieldSelector::UID)
+                    .range(0..(1_u128 << 63))
+                    .unwrap(),
+            );
         let mut state = State::default();
 
         let (event, next) = step(&api, &config, state).await;
@@ -1570,6 +1612,9 @@ mod tests {
                 assert_eq!(first.continue_token.as_deref(), None);
                 assert_eq!(second.continue_token.as_deref(), Some("first"));
                 assert_eq!(third.continue_token.as_deref(), Some("second"));
+                for page in [first, second, third] {
+                    assert_eq!(page.shard_selector, config.shard_selector);
+                }
 
                 assert_eq!(first.limit, Some(1));
                 assert_eq!(first.label_selector.as_deref(), Some("app=test"));
@@ -1582,8 +1627,78 @@ mod tests {
                     Some("metadata.name!=ignored")
                 );
                 assert!(!watch_params.send_initial_events);
+                assert_eq!(watch_params.shard_selector, config.shard_selector);
             }
             _ => panic!("unexpected API call sequence"),
+        }
+    }
+
+    #[test]
+    fn default_config_does_not_restrict_shards() {
+        let config = Config::default();
+        assert!(config.to_list_params().shard_selector.is_none());
+        assert!(
+            config
+                .to_watch_params(WatchPhase::Initial)
+                .shard_selector
+                .is_none()
+        );
+        assert!(
+            config
+                .to_watch_params(WatchPhase::Resumed)
+                .shard_selector
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn listwatch_preserves_shard_selector_after_expired_watch() {
+        let api = TestMode::<ConfigMap>::new(
+            vec![
+                Ok(ResultPage::empty().resource_version(Some("1")).into()),
+                Ok(ResultPage::empty().resource_version(Some("2")).into()),
+            ],
+            vec![Sequence::new(vec![SequenceStep::List(
+                vec![Ok(WatchEvent::Error(Box::new(Status {
+                    code: 410,
+                    ..Default::default()
+                })))]
+                .into(),
+            )])],
+        );
+        let config = Config::default().shard_selector(
+            ShardSelector::new(kube_client::core::params::ShardFieldSelector::UID)
+                .range(0..(1_u128 << 63))
+                .unwrap(),
+        );
+        let mut state = State::default();
+        for expected in [
+            Some("Init"),
+            Some("InitDone"),
+            None,
+            Some("Init"),
+            Some("InitDone"),
+        ] {
+            let (event, next) = step(&api, &config, state).await;
+            state = next;
+            if let Some(expected) = expected {
+                assert_eq!(event.unwrap().to_string(), expected);
+            } else {
+                assert!(matches!(event, Err(super::Error::WatchError(status)) if status.code == 410));
+            }
+        }
+        let records = api.get_recordings();
+        assert!(matches!(&records[..], [
+            Recording::List(_),
+            Recording::Watch(_, _),
+            Recording::List(_)
+        ]));
+        for record in records.iter() {
+            let selector = match record {
+                Recording::List(params) => &params.shard_selector,
+                Recording::Watch(params, _) => &params.shard_selector,
+            };
+            assert_eq!(selector, &config.shard_selector);
         }
     }
 
