@@ -7,9 +7,34 @@ UNRELEASED
 ===================
  * see https://github.com/kube-rs/kube/compare/5.3.0...main
 
+[5.3.0](https://github.com/kube-rs/kube/releases/tag/5.3.0) / 2026-12-05
+===================
+<!-- Release notes generated using configuration in .github/release.yml at 5.3.0 -->
+
+## What's Changed
+### Changed
+* Forward all ListParams query parameters in delete_collection by @doxxx93 in https://github.com/kube-rs/kube/pull/2186
+### Fixed
+* Keep exec plugin env and args out of AuthExecRun errors by @doxxx93 in https://github.com/kube-rs/kube/pull/2172
+* schema: hoist uniform scalar type from anyOf branches by @aloneangel45 in https://github.com/kube-rs/kube/pull/2165
+* runtime: fix graceful shutdown before store is ready by @kwohlfahrt in https://github.com/kube-rs/kube/pull/2183
+* Return errors instead of panicking when parsing Duration by @doxxx93 in https://github.com/kube-rs/kube/pull/2187
+* Fix exec and attach hangs after the switch to simplex pipes by @doxxx93 in https://github.com/kube-rs/kube/pull/2185
+* core: validate and encode object name properly by @pan93412 in https://github.com/kube-rs/kube/pull/2179
+* runtime: wake all readers waiting on a store's readiness by @diminishedprime in https://github.com/kube-rs/kube/pull/2184
+* client: close idle connections without further requests by @pan93412 in https://github.com/kube-rs/kube/pull/2188
+* Release pending scheduler items in FIFO order by @doxxx93 in https://github.com/kube-rs/kube/pull/2173
+
+
+* @aloneangel45 made their first contribution in https://github.com/kube-rs/kube/pull/2165
+* @pan93412 made their first contribution in https://github.com/kube-rs/kube/pull/2179
+* @diminishedprime made their first contribution in https://github.com/kube-rs/kube/pull/2184
+
+**Full Changelog**: https://github.com/kube-rs/kube/compare/5.2.0...5.3.0
+
 5.3.0 / 2026-12-05
 ===================
- * see https://github.com/kube-rs/kube/compare/5.2.0...main
+ * see https://github.com/kube-rs/kube/compare/5.3.0...main
 
 [5.2.0](https://github.com/kube-rs/kube/releases/tag/5.2.0) / 2026-11-24
 ===================
@@ -35,7 +60,7 @@ Fixes a [vulnerability](https://github.com/kube-rs/kube/security/advisories/GHSA
 
 5.2.0 / 2026-11-24
 ===================
- * see https://github.com/kube-rs/kube/compare/5.2.0...main
+ * see https://github.com/kube-rs/kube/compare/5.3.0...main
 
 [5.1.0](https://github.com/kube-rs/kube/releases/tag/5.1.0) / 2026-11-12
 ===================
@@ -70,7 +95,7 @@ Maintenance release.
 
 5.1.0 / 2026-11-12
 ===================
- * see https://github.com/kube-rs/kube/compare/5.2.0...main
+ * see https://github.com/kube-rs/kube/compare/5.3.0...main
 
 [5.0.0](https://github.com/kube-rs/kube/releases/tag/5.0.0) / 2026-11-01
 ===================
@@ -182,7 +207,7 @@ In particular this release, a special thank you to @daemonfire300 for the new [t
 
 4.2.0 / 2026-07-22
 ===================
- * see https://github.com/kube-rs/kube/compare/5.2.0...main
+ * see https://github.com/kube-rs/kube/compare/5.3.0...main
 
 [4.0.0](https://github.com/kube-rs/kube/releases/tag/4.0.0) / 2026-06-16
 ===================
@@ -296,7 +321,7 @@ Better timeout and retry handling to better deal with flaky network conditions, 
 
 4.0.0 / 2026-06-16
 ===================
- * see https://github.com/kube-rs/kube/compare/5.2.0...main
+ * see https://github.com/kube-rs/kube/compare/5.3.0...main
 
 [3.1.0](https://github.com/kube-rs/kube/releases/tag/3.1.0) / 2026-03-17
 ===================
@@ -328,7 +353,7 @@ Maintenance release with fixes for schemas/validation, client exec blocking and 
 
 3.1.0 / 2026-03-17
 ===================
- * see https://github.com/kube-rs/kube/compare/5.2.0...main
+ * see https://github.com/kube-rs/kube/compare/5.3.0...main
 
 [3.0.1](https://github.com/kube-rs/kube/releases/tag/3.0.1) / 2026-01-30
 ===================
