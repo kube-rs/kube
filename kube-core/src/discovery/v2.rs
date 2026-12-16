@@ -6,7 +6,17 @@
 //! The Aggregated Discovery API is available since Kubernetes 1.26 (beta) and stable in 1.30+.
 
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ListMeta, ObjectMeta};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+
+// Kubernetes serializes nil Go slices as null, including verbs on
+// subresource-only API groups such as subresources.kubevirt.io.
+fn deserialize_null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
 
 /// Content negotiation Accept header for Aggregated Discovery API v2
 pub const ACCEPT_AGGREGATED_DISCOVERY_V2: &str = "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList,application/json;g=apidiscovery.k8s.io;v=v2beta1;as=APIGroupDiscoveryList,application/json";
@@ -24,7 +34,7 @@ pub struct APIGroupDiscoveryList {
 
     /// items is the list of groups for discovery.
     /// The groups are listed in priority order.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_as_default")]
     pub items: Vec<APIGroupDiscovery>,
 }
 
@@ -91,7 +101,7 @@ pub struct APIResourceDiscovery {
     pub singular_resource: Option<String>,
 
     /// verbs is a list of supported API operation types (this includes but is not limited to get, list, watch, create, update, patch, delete, deletecollection, and proxy).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_as_default")]
     pub verbs: Vec<String>,
 
     /// shortNames is a list of suggested short names of the resource.
@@ -128,7 +138,7 @@ pub struct APISubresourceDiscovery {
     pub accepted_types: Vec<GroupVersionKind>,
 
     /// verbs is a list of supported API operation types (this includes but is not limited to get, list, watch, create, update, patch, delete).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_as_default")]
     pub verbs: Vec<String>,
 }
 
@@ -153,6 +163,62 @@ pub struct GroupVersionKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_items_accept_null_missing_and_empty() {
+        for json in [r#"{}"#, r#"{"items":null}"#, r#"{"items":[]}"#] {
+            let discovery: APIGroupDiscoveryList = serde_json::from_str(json).unwrap();
+            assert!(discovery.items.is_empty());
+        }
+    }
+
+    #[test]
+    fn discovery_verbs_accept_null_missing_and_empty() {
+        for json in [r#"{}"#, r#"{"verbs":null}"#, r#"{"verbs":[]}"#] {
+            let resource: APIResourceDiscovery = serde_json::from_str(json).unwrap();
+            let subresource: APISubresourceDiscovery = serde_json::from_str(json).unwrap();
+            assert!(resource.verbs.is_empty());
+            assert!(subresource.verbs.is_empty());
+        }
+    }
+
+    #[test]
+    fn discovery_verbs_preserve_values_and_reject_invalid_types() {
+        let json = r#"{"verbs":["get","list"]}"#;
+        let resource: APIResourceDiscovery = serde_json::from_str(json).unwrap();
+        let subresource: APISubresourceDiscovery = serde_json::from_str(json).unwrap();
+        assert_eq!(resource.verbs, ["get", "list"]);
+        assert_eq!(subresource.verbs, ["get", "list"]);
+        for json in [r#"{"verbs":"get"}"#, r#"{"verbs":[null]}"#] {
+            assert!(serde_json::from_str::<APIResourceDiscovery>(json).is_err());
+            assert!(serde_json::from_str::<APISubresourceDiscovery>(json).is_err());
+        }
+    }
+
+    #[test]
+    fn discovery_kubevirt_subresources_with_null_verbs() {
+        let json = r#"{
+            "kind":"APIGroupDiscoveryList",
+            "apiVersion":"apidiscovery.k8s.io/v2",
+            "items":[{
+                "metadata":{"name":"subresources.kubevirt.io"},
+                "versions":[{
+                    "version":"v1",
+                    "resources":[{
+                        "resource":"virtualmachines",
+                        "scope":"Namespaced",
+                        "verbs":null,
+                        "subresources":[{"subresource":"start","verbs":null}]
+                    }],
+                    "freshness":"Current"
+                }]
+            }]
+        }"#;
+        let discovery: APIGroupDiscoveryList = serde_json::from_str(json).unwrap();
+        let resource = &discovery.items[0].versions[0].resources[0];
+        assert!(resource.verbs.is_empty());
+        assert!(resource.subresources[0].verbs.is_empty());
+    }
 
     #[test]
     fn deserialize_api_group_discovery_list() {
@@ -233,8 +299,8 @@ mod tests {
         assert_eq!(deployments.singular_resource, Some("deployment".to_string()));
         assert_eq!(deployments.short_names, vec!["deploy"]);
         assert_eq!(deployments.categories, vec!["all"]);
-        assert!(deployments.verbs.contains(&"create".to_string()));
-        assert!(deployments.verbs.contains(&"watch".to_string()));
+        assert!(deployments.verbs.iter().any(|verb| verb == "create"));
+        assert!(deployments.verbs.iter().any(|verb| verb == "watch"));
 
         let response_kind = deployments.response_kind.as_ref().unwrap();
         assert_eq!(response_kind.group, Some("apps".to_string()));
