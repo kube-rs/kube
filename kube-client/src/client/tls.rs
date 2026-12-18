@@ -10,12 +10,14 @@ pub mod rustls_tls {
     // Only the webpki-roots fallback uses this; the default platform-verifier path does not.
     #[cfg(feature = "webpki-roots")] use hyper_rustls::ConfigBuilderExt;
     use rustls::{
-        self, ClientConfig, DigitallySignedStruct, RootCertStore,
+        self, CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore,
         client::{
             WebPkiServerVerifier,
             danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+            verify_server_name,
         },
-        pki_types::{CertificateDer, InvalidDnsNameError, PrivateKeyDer, ServerName},
+        pki_types::{CertificateDer, InvalidDnsNameError, PrivateKeyDer, ServerName, UnixTime},
+        server::ParsedCertificate,
     };
     use thiserror::Error;
 
@@ -63,7 +65,9 @@ pub mod rustls_tls {
         accept_invalid: bool,
     ) -> Result<ClientConfig, Error> {
         let config_builder = if let Some(certs) = root_certs {
-            ClientConfig::builder().with_root_certificates(root_store(certs)?)
+            ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(CertificateAuthorityVerifier::new(certs)?))
         } else {
             // No CA was configured (e.g. the kubeconfig has no `certificate-authority`),
             // so defer to the trust store, mirroring how client-go leaves `RootCAs`
@@ -111,6 +115,92 @@ pub mod rustls_tls {
                 .map_err(|e| Error::AddRootCertificate(Box::new(e)))?;
         }
         Ok(root_store)
+    }
+
+    /// Verifies the server against the configured `certificate-authority`,
+    /// the way client-go does.
+    ///
+    /// The configured certificates are the trust anchors, as usual. In
+    /// addition, a server certificate that is byte-for-byte identical to one of
+    /// them is trusted directly, even when its issuer isn't configured: Go's
+    /// `x509.Certificate.Verify` accepts a leaf found in `Roots`, so kubeconfigs
+    /// that carry the API server's own certificate (rather than the CA that
+    /// issued it) work with `kubectl`. webpki only builds chains to an anchor
+    /// that *issued* the certificate, so without this such a kubeconfig fails
+    /// with `UnknownIssuer` (#1767).
+    ///
+    /// A directly trusted certificate gets the checks Go applies to it. webpki
+    /// checks the certificate's own validity period and extended key usage
+    /// before it looks for an issuer, so an `UnknownIssuer` result means those
+    /// passed; the server name is checked after the chain, so it's checked here.
+    #[derive(Debug)]
+    struct CertificateAuthorityVerifier {
+        inner: Arc<WebPkiServerVerifier>,
+        certs: Vec<CertificateDer<'static>>,
+    }
+
+    impl CertificateAuthorityVerifier {
+        fn new(root_certs: &[Vec<u8>]) -> Result<Self, Error> {
+            let inner = WebPkiServerVerifier::builder(Arc::new(root_store(root_certs)?))
+                .build()
+                .map_err(|e| Error::AddRootCertificate(Box::new(e)))?;
+            let certs = root_certs.iter().cloned().map(CertificateDer::from).collect();
+            Ok(Self { inner, certs })
+        }
+
+        /// Whether `end_entity` is one of the configured certificates.
+        fn is_configured(&self, end_entity: &CertificateDer) -> bool {
+            self.certs.iter().any(|cert| cert.as_ref() == end_entity.as_ref())
+        }
+    }
+
+    impl ServerCertVerifier for CertificateAuthorityVerifier {
+        fn verify_server_cert(
+            &self,
+            end_entity: &CertificateDer,
+            intermediates: &[CertificateDer],
+            server_name: &ServerName,
+            ocsp_response: &[u8],
+            now: UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            match self
+                .inner
+                .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+            {
+                Err(rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer))
+                    if self.is_configured(end_entity) =>
+                {
+                    verify_server_name(&ParsedCertificate::try_from(end_entity)?, server_name)?;
+                    tracing::debug!(
+                        "server certificate is in the certificate-authority; trusting it directly"
+                    );
+                    Ok(ServerCertVerified::assertion())
+                }
+                result => result,
+            }
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            self.inner.verify_tls12_signature(message, cert, dss)
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            self.inner.verify_tls13_signature(message, cert, dss)
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            self.inner.supported_verify_schemes()
+        }
     }
 
     /// A [`ServerCertVerifier`] that re-reads the CA bundle file roughly once
@@ -357,6 +447,160 @@ FRU=
             drop(file);
             expire(&verifier);
             assert!(Arc::ptr_eq(&verifier.current(), &second));
+        }
+
+        // A CA and three EC P-256 server certificates it issued, all valid
+        // from 2026-12-07T16:04:32Z until 2126-11-13T16:04:32Z, for
+        // DNS:kubernetes.test, with
+        // subject O=kubernetes, CN=kubernetes (like a kube-apiserver's).
+        // SERVER and SIBLING have extKeyUsage serverAuth, CLIENT_ONLY clientAuth.
+        // Regenerate with:
+        //   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+        //     -keyout ca.key -out ca.pem -days 36500 -subj "/CN=test-ca"
+        //   openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+        //     -keyout leaf.key -out leaf.csr -subj "/O=kubernetes/CN=kubernetes"
+        //   printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:kubernetes.test\n' > leaf.ext
+        //   openssl x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
+        //     -days 36500 -extfile leaf.ext -out leaf.pem
+        const ISSUER: &str = "-----BEGIN CERTIFICATE-----
+MIIBWjCCAQCgAwIBAgIUVxjjiO0kJ6S9ZxO1ioK209T+BOcwCgYIKoZIzj0EAwIw
+EjEQMA4GA1UEAwwHdGVzdC1jYTAgFw0yNjEyMDcxNjA0MzJaGA8yMTI2MTExMzE2
+MDQzMlowEjEQMA4GA1UEAwwHdGVzdC1jYTBZMBMGByqGSM49AgEGCCqGSM49AwEH
+A0IABOZ5gcuvmL//kZnIaGddkrNMS+tUj7P2kRZZ35mDcQ8slAscldvfDoj/SxTC
+xc2GIF01+MzUPgviVWMuwSqyoNejMjAwMB0GA1UdDgQWBBRm3vFk5xnRvVBPghmW
+g0RlaR03GTAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0gAMEUCIHfHNyDM
+QebcYXVoGRUUCdk6ORKQfDoK6ko+uBsC+MMfAiEA9jDazxmPxA5lGNnuTYDlanGz
++oPPEHY3tZ0da2ihyxM=
+-----END CERTIFICATE-----
+";
+        const SERVER: &str = "-----BEGIN CERTIFICATE-----
+MIIBkDCCATegAwIBAgIUJAgLItCTiOlOaZDFoEBelBrEDxIwCgYIKoZIzj0EAwIw
+EjEQMA4GA1UEAwwHdGVzdC1jYTAgFw0yNjEyMDcxNjA0MzJaGA8yMTI2MTExMzE2
+MDQzMlowKjETMBEGA1UECgwKa3ViZXJuZXRlczETMBEGA1UEAwwKa3ViZXJuZXRl
+czBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABMZNFpPy2hxIt8/vRyqdA1Ta9Vp6
+RT+teMlt1fq9fsgzMHBiybsInR1yCCFrLsZ+P5F3FuqYqfQtxZ2VMs9hGYKjUTBP
+MAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUF
+BwMBMBoGA1UdEQQTMBGCD2t1YmVybmV0ZXMudGVzdDAKBggqhkjOPQQDAgNHADBE
+AiAiqCU0WkMveVpF2tZHsNSKmQ2nZSEawTY7tSesYhRN0AIgLla+KD4La7B9qxT7
+n5oGq4IsQb8CFwjnvw/w9tkZioE=
+-----END CERTIFICATE-----
+";
+        const SIBLING: &str = "-----BEGIN CERTIFICATE-----
+MIIBkDCCATegAwIBAgIUJAgLItCTiOlOaZDFoEBelBrEDxMwCgYIKoZIzj0EAwIw
+EjEQMA4GA1UEAwwHdGVzdC1jYTAgFw0yNjEyMDcxNjA0MzJaGA8yMTI2MTExMzE2
+MDQzMlowKjETMBEGA1UECgwKa3ViZXJuZXRlczETMBEGA1UEAwwKa3ViZXJuZXRl
+czBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABKEscUADGJQXXFtPbRlyTnmIdqVi
+0qBNVmBNDvVQTB5WGKQeUyXrZi3TMoTRHWjD1Wb94t25/zAjoTk7ZRVmn26jUTBP
+MAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUF
+BwMBMBoGA1UdEQQTMBGCD2t1YmVybmV0ZXMudGVzdDAKBggqhkjOPQQDAgNHADBE
+AiA+GiWHHJA578pygoMnn1L9mNK9/Q6oGsA9U7rPuC/4BwIgPqAY660DC2sy+6gH
+uaMLlVr7pY0J0yLHy2o0FzLqOf0=
+-----END CERTIFICATE-----
+";
+        const CLIENT_ONLY: &str = "-----BEGIN CERTIFICATE-----
+MIIBkDCCATegAwIBAgIUJAgLItCTiOlOaZDFoEBelBrEDxQwCgYIKoZIzj0EAwIw
+EjEQMA4GA1UEAwwHdGVzdC1jYTAgFw0yNjEyMDcxNjA0MzJaGA8yMTI2MTExMzE2
+MDQzMlowKjETMBEGA1UECgwKa3ViZXJuZXRlczETMBEGA1UEAwwKa3ViZXJuZXRl
+czBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABP51DBpUwK2/hBxA5BY1JsH+iaBt
+kmkrYDmn1CFMmOM+ruofefyLuMoHL2hqQeL7TjvqR40K5oL32kOUPX7lgAGjUTBP
+MAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUF
+BwMCMBoGA1UdEQQTMBGCD2t1YmVybmV0ZXMudGVzdDAKBggqhkjOPQQDAgNHADBE
+AiBK6fp6tfs7YK+6zNoI/l8Pmz9T+8IcYcOdBo975lPidQIgJITXVC1BwW6jRV6k
+AtYqqE0KncdhO+YjH+Mb8IOtLlw=
+-----END CERTIFICATE-----
+";
+        /// Seconds since the epoch: before, during, and after the validity period.
+        const YEAR_2000: u64 = 946_684_800;
+        const YEAR_2030: u64 = 1_893_456_000;
+        const YEAR_2200: u64 = 7_258_118_400;
+
+        fn der(pem: &str) -> Vec<u8> {
+            crate::config::certs(pem.as_bytes()).unwrap().remove(0)
+        }
+
+        /// `server` verified against a kubeconfig `certificate-authority`
+        /// holding `configured`.
+        fn verify(
+            configured: &[&str],
+            server: &str,
+            name: &str,
+            now: u64,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            #[cfg(feature = "aws-lc-rs")]
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+            let configured: Vec<Vec<u8>> = configured.iter().map(|pem| der(pem)).collect();
+            CertificateAuthorityVerifier::new(&configured)
+                .unwrap()
+                .verify_server_cert(
+                    &CertificateDer::from(der(server)),
+                    &[],
+                    &ServerName::try_from(name.to_string()).unwrap(),
+                    &[],
+                    UnixTime::since_unix_epoch(Duration::from_secs(now)),
+                )
+        }
+
+        fn certificate_error(result: Result<ServerCertVerified, rustls::Error>) -> CertificateError {
+            match result {
+                Err(rustls::Error::InvalidCertificate(error)) => error,
+                other => panic!("expected a certificate error, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn a_configured_ca_verifies_the_certificates_it_issued() {
+            assert!(verify(&[ISSUER], SERVER, "kubernetes.test", YEAR_2030).is_ok());
+            assert!(verify(&[ISSUER], SIBLING, "kubernetes.test", YEAR_2030).is_ok());
+        }
+
+        // #1767: a kubeconfig whose certificate-authority is the server's own
+        // certificate, not the CA that issued it, works with kubectl.
+        #[test]
+        fn a_configured_server_certificate_is_trusted_directly() {
+            assert!(verify(&[SERVER], SERVER, "kubernetes.test", YEAR_2030).is_ok());
+            // Alongside other certificates in the bundle, too.
+            assert!(verify(&[CLIENT_ONLY, SERVER], SERVER, "kubernetes.test", YEAR_2030).is_ok());
+        }
+
+        #[test]
+        fn only_the_configured_server_certificate_is_trusted_directly() {
+            // SIBLING has the same issuer, subject, and name, but isn't configured.
+            assert!(matches!(
+                certificate_error(verify(&[SERVER], SIBLING, "kubernetes.test", YEAR_2030)),
+                CertificateError::UnknownIssuer
+            ));
+        }
+
+        #[test]
+        fn a_directly_trusted_certificate_must_name_the_server() {
+            assert!(matches!(
+                certificate_error(verify(&[SERVER], SERVER, "other.test", YEAR_2030)),
+                CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. }
+            ));
+        }
+
+        // These two rely on webpki checking the certificate itself before
+        // looking for its issuer (see `CertificateAuthorityVerifier`); if that
+        // changed, a configured certificate would be trusted without them.
+        #[test]
+        fn a_directly_trusted_certificate_must_be_within_its_validity_period() {
+            assert!(matches!(
+                certificate_error(verify(&[SERVER], SERVER, "kubernetes.test", YEAR_2200)),
+                CertificateError::Expired | CertificateError::ExpiredContext { .. }
+            ));
+            assert!(matches!(
+                certificate_error(verify(&[SERVER], SERVER, "kubernetes.test", YEAR_2000)),
+                CertificateError::NotValidYet | CertificateError::NotValidYetContext { .. }
+            ));
+        }
+
+        #[test]
+        fn a_directly_trusted_certificate_must_allow_server_auth() {
+            assert!(matches!(
+                certificate_error(verify(&[CLIENT_ONLY], CLIENT_ONLY, "kubernetes.test", YEAR_2030)),
+                CertificateError::InvalidPurpose | CertificateError::InvalidPurposeContext { .. }
+            ));
         }
     }
 
