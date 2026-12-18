@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 /// The following two transformations are applied
 ///  * Rewrite enums from `oneOf` to `object`s with multiple variants ([schemars#84](https://github.com/GREsau/schemars/issues/84))
 ///  * Rewrite untagged enums from `anyOf` to `object`s with multiple variants ([kube#1028](https://github.com/kube-rs/kube/pull/1028))
+///  * Merge untagged enums of plain enums from `anyOf` into a single `enum` ([kube#1622](https://github.com/kube-rs/kube/issues/1622))
 ///  * Rewrite `additionalProperties` from `#[serde(flatten)]` to `x-kubernetes-preserve-unknown-fields` ([kube#844](https://github.com/kube-rs/kube/issues/844))
 ///
 /// This is used automatically by `kube::derive`'s `#[derive(CustomResource)]`,
@@ -319,6 +320,9 @@ impl Transform for StructuralSchemaRewriter {
     fn transform(&mut self, transform_schema: &mut schemars::Schema) {
         schemars::transform::transform_subschemas(self, transform_schema);
 
+        // Untagged enums of plain enums are serialized using `any_of` with one enum per variant
+        merge_any_of_enum_values(transform_schema);
+
         let mut schema: SchemaObject = match serde_json::from_value(transform_schema.clone().to_value()).ok()
         {
             Some(schema) => schema,
@@ -339,6 +343,11 @@ impl Transform for StructuralSchemaRewriter {
             }
 
             if let Some(any_of) = &mut subschemas.any_of {
+                // Untagged enums whose branches all share a single scalar type cannot be merged
+                // into one enum when extra constraints like `maxLength` or `minimum` are present,
+                // so hoist the common scalar `type` onto the parent before stripping branches.
+                hoist_any_of_scalar_type(any_of, &mut schema.instance_type);
+
                 // Untagged enums are serialized using `any_of`
                 // Variant descriptions are not pushed into properties (because they are not for the field).
                 hoist_subschema_properties(any_of, &mut schema.object, &mut schema.instance_type, false);
@@ -494,6 +503,90 @@ fn hoist_subschema_enum_values(
     })
 }
 
+/// Merge `anyOf` branches into a single enum when every branch is a plain enum of the same type.
+///
+/// A branch with only a `type` (e.g. `String` next to a unit enum) accepts any value of that type,
+/// so the merged schema keeps the `type` and drops the `enum`.
+///
+/// Branch descriptions are dropped, since Kubernetes can't attach them to individual values.
+/// Any other `anyOf` is left untouched.
+fn merge_any_of_enum_values(schema: &mut schemars::Schema) {
+    let Some(obj) = schema.as_object_mut() else {
+        return;
+    };
+    if obj.contains_key("type") || obj.contains_key("enum") {
+        return;
+    }
+    let Some(Value::Array(any_of)) = obj.get("anyOf") else {
+        return;
+    };
+
+    // `Option<T>` of a composite `T` is `anyOf: [T, null]`. Once `T` has collapsed to a bare scalar
+    // type, unwrap it like schemars does for plain types, before the rewriter strips the branch's type.
+    // Parents with other keywords are hand-written schemas, not an `Option` wrapper, so leave them.
+    if let [Value::Object(inner), null] = any_of.as_slice()
+        && null == &json!({ "enum": [null], "nullable": true })
+        && obj
+            .keys()
+            .all(|k| matches!(k.as_str(), "anyOf" | "description" | "default"))
+        && matches!(
+            inner.get("type").and_then(Value::as_str),
+            Some("string" | "integer" | "number" | "boolean")
+        )
+        && inner.keys().all(|k| matches!(k.as_str(), "type" | "description"))
+    {
+        let inner = inner.clone();
+        obj.remove("anyOf");
+        for (key, value) in inner {
+            obj.entry(key).or_insert(value);
+        }
+        obj.insert("nullable".into(), Value::Bool(true));
+        return;
+    }
+
+    let mut instance_type = None;
+    let mut enum_values = Vec::new();
+    let mut unrestricted = false;
+    for branch in any_of {
+        let Some(branch) = branch.as_object() else {
+            return;
+        };
+        if branch
+            .keys()
+            .any(|k| !matches!(k.as_str(), "type" | "enum" | "description"))
+        {
+            return;
+        }
+        let Some(variant_type @ Value::String(_)) = branch.get("type") else {
+            return;
+        };
+        if instance_type.get_or_insert(variant_type) != &variant_type {
+            return;
+        }
+        match branch.get("enum") {
+            Some(Value::Array(variant_values)) => {
+                for value in variant_values {
+                    if !enum_values.contains(value) {
+                        enum_values.push(value.clone());
+                    }
+                }
+            }
+            None => unrestricted = true,
+            Some(_) => return,
+        }
+    }
+
+    // Only rewrite unions of enums; leave enum-free `anyOf`s to the existing rewrites
+    let Some(instance_type) = instance_type.cloned().filter(|_| !enum_values.is_empty()) else {
+        return;
+    };
+    obj.remove("anyOf");
+    obj.insert("type".into(), instance_type);
+    if !unrestricted {
+        obj.insert("enum".into(), enum_values.into());
+    }
+}
+
 /// Bring all property definitions from subschemas up to the root schema,
 /// since Kubernetes doesn't allow subschemas to define properties.
 fn hoist_subschema_properties(
@@ -567,6 +660,60 @@ fn hoist_subschema_properties(
     }
 }
 
+fn is_scalar_instance_type(instance_type: &InstanceType) -> bool {
+    matches!(
+        instance_type,
+        InstanceType::String | InstanceType::Integer | InstanceType::Number | InstanceType::Boolean
+    )
+}
+
+fn hoist_any_of_scalar_type(any_of: &mut [Schema], instance_type: &mut Option<SingleOrVec<InstanceType>>) {
+    if any_of.is_empty() {
+        return;
+    }
+
+    let mut uniform_type: Option<InstanceType> = None;
+    for variant in any_of.iter() {
+        let Schema::Object(SchemaObject {
+            instance_type: Some(SingleOrVec::Single(variant_ty)),
+            subschemas: None,
+            array: None,
+            object: None,
+            ..
+        }) = variant
+        else {
+            return;
+        };
+
+        if !is_scalar_instance_type(variant_ty) {
+            return;
+        }
+
+        match uniform_type.as_ref() {
+            None => uniform_type = Some(*variant_ty.as_ref()),
+            Some(expected) if expected == variant_ty.as_ref() => {}
+            Some(_) => return,
+        }
+    }
+
+    let Some(uniform_type) = uniform_type else {
+        return;
+    };
+
+    match instance_type {
+        None => *instance_type = Some(SingleOrVec::Single(Box::new(uniform_type))),
+        Some(SingleOrVec::Single(parent_ty)) if parent_ty.as_ref() == &uniform_type => {}
+        Some(_) => return,
+    }
+
+    for variant in any_of.iter_mut() {
+        if let Schema::Object(variant_obj) = variant {
+            variant_obj.instance_type = None;
+            variant_obj.metadata = None;
+        }
+    }
+}
+
 fn only_item<I: Iterator>(mut i: I) -> Option<I::Item> {
     let item = i.next()?;
     if i.next().is_some() {
@@ -590,6 +737,185 @@ fn merge_metadata(
                     "variant defined type {variant_type:?}, conflicting with existing type {common_type:?}"
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn merged(schema: Value) -> Value {
+        let mut schema: schemars::Schema = serde_json::from_value(schema).unwrap();
+        merge_any_of_enum_values(&mut schema);
+        schema.to_value()
+    }
+
+    #[test]
+    fn merge_any_of_enum_values_merges_same_type_enums() {
+        assert_eq!(
+            merged(json!({
+                "description": "kept",
+                "anyOf": [
+                    { "type": "integer", "enum": [1, 2], "description": "dropped" },
+                    { "type": "integer", "enum": [2, 3] },
+                ],
+            })),
+            json!({ "description": "kept", "type": "integer", "enum": [1, 2, 3] })
+        );
+    }
+
+    #[test]
+    fn merge_any_of_enum_values_drops_enum_for_plain_type_branch() {
+        assert_eq!(
+            merged(json!({
+                "anyOf": [
+                    { "type": "string", "enum": ["a", "b"] },
+                    { "type": "string" },
+                ],
+            })),
+            json!({ "type": "string" })
+        );
+    }
+
+    #[test]
+    fn merge_any_of_enum_values_unwraps_optional_plain_type() {
+        assert_eq!(
+            merged(json!({
+                "description": "field",
+                "anyOf": [
+                    { "type": "string", "description": "type" },
+                    { "enum": [null], "nullable": true },
+                ],
+            })),
+            json!({ "description": "field", "type": "string", "nullable": true })
+        );
+    }
+
+    fn rewrite_structural(schema: serde_json::Value) -> serde_json::Value {
+        let mut s: schemars::Schema = serde_json::from_value(schema).unwrap();
+        Transform::transform(&mut StructuralSchemaRewriter, &mut s);
+        s.to_value()
+    }
+
+    #[test]
+    fn rewriter_hoists_uniform_scalar_type_from_any_of() {
+        assert_eq!(
+            rewrite_structural(json!({
+                "anyOf": [
+                    { "type": "string", "enum": ["Spam", "Eggs"] },
+                    { "type": "string", "maxLength": 5 }
+                ]
+            })),
+            json!({
+                "type": "string",
+                "anyOf": [
+                    { "enum": ["Spam", "Eggs"] },
+                    { "maxLength": 5 }
+                ]
+            })
+        );
+
+        assert_eq!(
+            rewrite_structural(json!({
+                "anyOf": [
+                    { "type": "integer", "format": "uint32", "minimum": 1, "maximum": 10 },
+                    { "type": "integer", "format": "uint32", "minimum": 100 }
+                ]
+            })),
+            json!({
+                "type": "integer",
+                "anyOf": [
+                    { "format": "uint32", "minimum": 1, "maximum": 10 },
+                    { "format": "uint32", "minimum": 100 }
+                ]
+            })
+        );
+
+        assert_eq!(
+            rewrite_structural(json!({
+                "anyOf": [
+                    { "type": "string", "maxLength": 5 },
+                    { "type": "string" }
+                ]
+            })),
+            json!({
+                "type": "string",
+                "anyOf": [
+                    { "maxLength": 5 },
+                    {}
+                ]
+            })
+        );
+
+        assert_eq!(
+            rewrite_structural(json!({
+                "type": "number",
+                "anyOf": [
+                    { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    { "type": "number", "multipleOf": 5.0 }
+                ]
+            })),
+            json!({
+                "type": "number",
+                "anyOf": [
+                    { "minimum": 0.0, "maximum": 1.0 },
+                    { "multipleOf": 5.0 }
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn rewriter_does_not_hoist_mismatched_or_non_scalar_any_of() {
+        let mismatched = rewrite_structural(json!({
+            "anyOf": [
+                { "type": "string", "enum": ["Spam", "Eggs"] },
+                { "type": "integer", "minimum": 0 }
+            ]
+        }));
+        assert!(mismatched.get("type").is_none());
+        assert_eq!(mismatched["anyOf"][0]["type"], json!("string"));
+
+        let nullable_null = rewrite_structural(json!({
+            "anyOf": [
+                { "type": "string", "enum": ["Spam", "Eggs"] },
+                { "type": "null" }
+            ]
+        }));
+        assert!(nullable_null.get("type").is_none());
+        assert_eq!(nullable_null["anyOf"][0]["type"], json!("string"));
+
+        let all_null = rewrite_structural(json!({
+            "anyOf": [
+                { "type": "null" },
+                { "type": "null" }
+            ]
+        }));
+        assert!(all_null.get("type").is_none());
+    }
+
+    #[test]
+    fn merge_any_of_enum_values_skips_other_any_of() {
+        for schema in [
+            // mismatched types
+            json!({ "anyOf": [{ "type": "string", "enum": ["a"] }, { "type": "integer", "enum": [1] }] }),
+            // Option<Enum>, handled by OptionalEnum
+            json!({ "anyOf": [{ "type": "string", "enum": ["a"] }, { "enum": [null], "nullable": true }] }),
+            // extra keywords
+            json!({ "anyOf": [{ "type": "string", "enum": ["a"] }, { "type": "string", "enum": ["b"], "format": "x" }] }),
+            // no enum branch at all
+            json!({ "anyOf": [{ "type": "string" }, { "type": "string" }] }),
+            // nullable non-scalar
+            json!({ "anyOf": [{ "type": "array" }, { "enum": [null], "nullable": true }] }),
+            // nullable with other keywords on the parent
+            json!({
+                "x-kubernetes-preserve-unknown-fields": true,
+                "anyOf": [{ "type": "string" }, { "enum": [null], "nullable": true }],
+            }),
+            json!({ "anyOf": [] }),
+        ] {
+            assert_eq!(merged(schema.clone()), schema);
         }
     }
 }

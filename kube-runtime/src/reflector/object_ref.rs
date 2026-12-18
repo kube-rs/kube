@@ -1,3 +1,5 @@
+#[cfg(feature = "unstable-runtime-subscribe")]
+use super::subscriber::SubscriberId;
 use educe::Educe;
 use k8s_openapi::{api::core::v1::ObjectReference, apimachinery::pkg::apis::meta::v1::OwnerReference};
 #[cfg(doc)] use kube_client::core::ObjectMeta;
@@ -5,6 +7,7 @@ use kube_client::{
     api::{DynamicObject, Resource},
     core::api_version_from_group_version,
 };
+#[cfg(feature = "unstable-runtime-subscribe")] use std::collections::BTreeSet;
 use std::{
     borrow::Cow,
     fmt::{Debug, Display},
@@ -57,6 +60,8 @@ pub trait Lookup {
             extra: Extra {
                 resource_version: self.resource_version().map(Cow::into_owned),
                 uid: self.uid().map(Cow::into_owned),
+                #[cfg(feature = "unstable-runtime-subscribe")]
+                pending_lookups: None,
             },
         }
     }
@@ -157,6 +162,9 @@ pub struct Extra {
     pub resource_version: Option<String>,
     /// The uid of the object
     pub uid: Option<String>,
+    /// Subscriber IDs pending a lookup on this reference
+    #[cfg(feature = "unstable-runtime-subscribe")]
+    pub pending_lookups: Option<BTreeSet<SubscriberId>>,
 }
 
 impl<K: Lookup> ObjectRef<K>
@@ -232,6 +240,8 @@ impl<K: Lookup> ObjectRef<K> {
                 extra: Extra {
                     resource_version: None,
                     uid: Some(owner.uid.clone()),
+                    #[cfg(feature = "unstable-runtime-subscribe")]
+                    pending_lookups: None,
                 },
             })
         } else {
@@ -276,10 +286,12 @@ impl<K: Lookup> From<ObjectRef<K>> for ObjectReference {
             dyntype: dt,
             name,
             namespace,
-            extra: Extra {
-                resource_version,
-                uid,
-            },
+            extra:
+                Extra {
+                    resource_version,
+                    uid,
+                    ..
+                },
         } = val;
         ObjectReference {
             api_version: Some(K::api_version(&dt).into_owned()),
@@ -359,6 +371,8 @@ mod tests {
             extra: Extra {
                 resource_version: Some("123".to_string()),
                 uid: Some("638ffacd-f666-4402-ba10-7848c66ef576".to_string()),
+                #[cfg(feature = "unstable-runtime-subscribe")]
+                pending_lookups: None,
             },
             ..minimal.clone()
         };

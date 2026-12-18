@@ -579,6 +579,209 @@ fn test_optional_int_or_string_nullable() {
     assert_eq!(optional.nullable, Some(true));
 }
 
+// Untagged enums of unit enums (issue #1622)
+#[derive(Serialize, Deserialize, Debug, Clone, JsonSchema)]
+enum BreakfastItem {
+    Spam,
+    Eggs,
+}
+
+/// Documented meal
+#[derive(Serialize, Deserialize, Debug, Clone, JsonSchema)]
+enum BreakfastMeal {
+    FullBreakfast,
+    Eggs,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, JsonSchema)]
+#[serde(untagged)]
+enum Breakfast {
+    /// Documented variant
+    Meal(BreakfastMeal),
+    Item(BreakfastItem),
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, JsonSchema)]
+enum BreakfastVariantUntagged {
+    FullBreakfast,
+    #[serde(untagged)]
+    Item(BreakfastItem),
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, JsonSchema)]
+#[serde(untagged)]
+enum BreakfastOrString {
+    Item(BreakfastItem),
+    Other(String),
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, JsonSchema)]
+#[serde(untagged)]
+enum ConstrainedBreakfast {
+    Item(BreakfastItem),
+    Other(#[schemars(length(max = 5))] String),
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, JsonSchema)]
+// Note: `#[schemars(range(...))]` only affects the generated OpenAPI schema conditions
+// (enforced by Kubernetes); derived `Deserialize` ignores schemars attributes and tries
+// untagged variants in declaration order.
+#[serde(untagged)]
+enum ConstrainedCount {
+    Small(#[schemars(range(min = 1, max = 10))] u32),
+    Large(#[schemars(range(min = 100))] u32),
+}
+
+#[derive(kube_derive::CustomResource, Serialize, Deserialize, Debug, Clone, JsonSchema)]
+#[kube(group = "clux.dev", version = "v1", kind = "ConstrainedTest")]
+struct ConstrainedTestSpec {
+    constrained: ConstrainedBreakfast,
+    optional_constrained: Option<ConstrainedBreakfast>,
+    count: ConstrainedCount,
+}
+
+#[test]
+fn untagged_constrained_scalar_any_of_hoists_type() {
+    use kube::CustomResourceExt;
+
+    let crd = serde_json::to_value(ConstrainedTest::crd()).unwrap();
+    let props = &crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"];
+
+    assert_eq!(
+        props["constrained"],
+        serde_json::json!({
+            "type": "string",
+            "anyOf": [
+                { "enum": ["Spam", "Eggs"] },
+                { "maxLength": 5 }
+            ]
+        })
+    );
+    assert_eq!(
+        props["optional_constrained"],
+        serde_json::json!({
+            "type": "string",
+            "nullable": true,
+            "anyOf": [
+                { "enum": ["Spam", "Eggs"] },
+                { "maxLength": 5 }
+            ]
+        })
+    );
+    assert_eq!(
+        props["count"],
+        serde_json::json!({
+            "type": "integer",
+            "anyOf": [
+                { "format": "uint32", "minimum": 1.0, "maximum": 10.0 },
+                { "format": "uint32", "minimum": 100.0 }
+            ]
+        })
+    );
+}
+
+/// Documented meal
+#[derive(Serialize, Deserialize, Debug, Clone, JsonSchema)]
+enum DocumentedBreakfastMeal {
+    FullBreakfast,
+    Porridge,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, JsonSchema)]
+#[serde(untagged)]
+enum DocumentedInnerType {
+    /// Documented variant
+    Meal(DocumentedBreakfastMeal),
+    Other(#[schemars(length(max = 5))] String),
+}
+
+#[derive(kube_derive::CustomResource, Serialize, Deserialize, Debug, Clone, JsonSchema)]
+#[kube(group = "clux.dev", version = "v1", kind = "DocInnerTest")]
+struct DocInnerTestSpec {
+    meal: DocumentedInnerType,
+}
+
+#[test]
+fn untagged_documented_enum_clears_branch_description() {
+    use kube::CustomResourceExt;
+
+    let crd = serde_json::to_value(DocInnerTest::crd()).unwrap();
+    let meal =
+        &crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]["meal"];
+
+    assert_eq!(
+        *meal,
+        serde_json::json!({
+            "type": "string",
+            "anyOf": [
+                { "enum": ["FullBreakfast", "Porridge"] },
+                { "maxLength": 5 }
+            ]
+        })
+    );
+}
+
+#[derive(CustomResource, Serialize, Deserialize, Debug, Clone, JsonSchema)]
+#[kube(group = "clux.dev", version = "v1", kind = "BreakfastTest")]
+struct BreakfastTestSpec {
+    breakfast: Breakfast,
+    maybe: Option<Breakfast>,
+    variant_untagged: BreakfastVariantUntagged,
+    mixed: BreakfastOrString,
+    maybe_mixed: Option<BreakfastOrString>,
+    mixed_list: Vec<Option<BreakfastOrString>>,
+}
+
+#[test]
+fn untagged_unit_enums_are_merged() {
+    use kube::core::CustomResourceExt;
+    let crd = BreakfastTest::crd();
+    let spec_schema = &crd.spec.versions[0]
+        .schema
+        .as_ref()
+        .unwrap()
+        .open_api_v3_schema
+        .as_ref()
+        .unwrap()
+        .properties
+        .as_ref()
+        .unwrap()["spec"];
+
+    assert_json_eq!(
+        spec_schema.properties,
+        serde_json::json!({
+            "breakfast": {
+                "type": "string",
+                "enum": ["FullBreakfast", "Eggs", "Spam"],
+            },
+            "maybe": {
+                "type": "string",
+                "enum": ["FullBreakfast", "Eggs", "Spam"],
+                "nullable": true,
+            },
+            "variant_untagged": {
+                "type": "string",
+                "enum": ["FullBreakfast", "Spam", "Eggs"],
+            },
+            // `Other(String)` accepts any string, so the enum is dropped
+            "mixed": {
+                "type": "string",
+            },
+            "maybe_mixed": {
+                "type": "string",
+                "nullable": true,
+            },
+            "mixed_list": {
+                "type": "array",
+                "items": {
+                    "type": "string",
+                    "nullable": true,
+                },
+            },
+        })
+    );
+}
+
 // Client-side CEL validation (`#[kube(cel)]` / `#[x_kube(cel)]`), issue #1670.
 // One struct exercises both surfaces:
 // - root `#[kube(cel, validation = ...)]` → `CelTest::validate_cel` / `validate_cel_update`

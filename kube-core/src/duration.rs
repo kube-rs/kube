@@ -60,6 +60,15 @@ pub enum ParseError {
     /// The number associated with a given unit was invalid.
     #[error("invalid floating-point number: {}", .0)]
     NotANumber(#[from] std::num::ParseFloatError),
+
+    /// A number had its own sign, as in `"1s-1s"` or `"1s+2s"`. Only the
+    /// duration as a whole may be signed, at the start.
+    #[error("unexpected sign: only the start of a duration may be signed")]
+    UnexpectedSign,
+
+    /// The duration is too large to be represented.
+    #[error("duration is too large")]
+    Overflow,
 }
 
 const EXPECTED_UNITS: &str = "expected one of 'ns', 'us', '\u{00b5}s', 'ms', 's', 'm', or 'h'";
@@ -122,6 +131,10 @@ impl FromStr for Duration {
 
         let mut total = time::Duration::from_secs(0);
         while !s.is_empty() && s != "0" {
+            // f64::from_str accepts a sign on every number; Go does not.
+            if s.starts_with(['+', '-']) {
+                return Err(ParseError::UnexpectedSign);
+            }
             let unit_start = s.find(|c: char| c.is_alphabetic()).ok_or(ParseError::NoUnit)?;
 
             let (val, rest) = s.split_at(unit_start);
@@ -147,7 +160,10 @@ impl FromStr for Duration {
                 _ => return Err(ParseError::InvalidUnit),
             };
 
-            total += base.mul_f64(val);
+            // `base.mul_f64(val)` and `+=`, without their panics
+            let component = time::Duration::try_from_secs_f64(val * base.as_secs_f64())
+                .map_err(|_| ParseError::Overflow)?;
+            total = total.checked_add(component).ok_or(ParseError::Overflow)?;
         }
 
         Ok(Duration {
@@ -450,6 +466,23 @@ mod tests {
         for (input, expected) in cases {
             let parsed = dbg!(input).parse::<Duration>().unwrap();
             assert_eq!(&dbg!(parsed), expected);
+        }
+    }
+
+    #[test]
+    fn errors_instead_of_panicking() {
+        // Go's time.ParseDuration returns an error for all of these.
+        let huge = format!("1{}ns", "0".repeat(400)); // parses to f64::INFINITY
+        for (input, expected) in [
+            ("1s-1s", ParseError::UnexpectedSign),
+            ("5s-3s", ParseError::UnexpectedSign),
+            ("1s+2s", ParseError::UnexpectedSign),
+            ("100000000000000000000h", ParseError::Overflow),
+            ("10000000000000000000s10000000000000000000s", ParseError::Overflow),
+            (huge.as_str(), ParseError::Overflow),
+        ] {
+            assert_eq!(dbg!(input).parse::<Duration>(), Err(expected));
+            assert!(serde_json::from_value::<Duration>(input.into()).is_err());
         }
     }
 }
