@@ -76,6 +76,16 @@ pub struct ListParams {
     ///
     /// See <https://kubernetes.io/docs/reference/using-api/api-concepts/#resource-versions> for details.
     pub resource_version: Option<String>,
+
+    /// Kubernetes 1.36 Sharded List/Watch selector.
+    ///
+    /// See <https://kubernetes.io/docs/reference/using-api/api-concepts/#sharded-list-and-watch>.
+    ///
+    /// Requires the apiserver's `ShardedListAndWatch` feature gate. If disabled,
+    /// the server ignores this selector and returns every matching object.
+    /// See the [sharding guidance](https://kube.rs/controllers/scaling/#sharding)
+    /// and the warning on [`ShardSelector`].
+    pub shard_selector: Option<ShardSelector<Complete>>,
 }
 
 impl ListParams {
@@ -101,6 +111,9 @@ impl ListParams {
         }
         if let Some(labels) = &self.label_selector {
             qp.append_pair("labelSelector", labels);
+        }
+        if let Some(selector) = &self.shard_selector {
+            selector.populate_qp(qp);
         }
         if let Some(limit) = &self.limit {
             qp.append_pair("limit", &limit.to_string());
@@ -137,6 +150,13 @@ impl ListParams {
 ///     .labels("kubernetes.io/lifecycle=spot");
 /// ```
 impl ListParams {
+    /// Configure the shard selector using at least one valid shard range.
+    #[must_use]
+    pub fn shard_selector(mut self, selector: ShardSelector<Complete>) -> Self {
+        self.shard_selector = Some(selector);
+        self
+    }
+
     /// Set the timeout field
     ///
     /// Has no effect since this value is not sent with list requests.
@@ -311,6 +331,159 @@ impl ValidationDirective {
     }
 }
 
+/// A shard hash range with an inclusive start and exclusive end.
+///
+/// Bounds use `u128` so the exclusive end can represent `2^64`, just past the largest `u64` hash.
+pub type ShardRange = std::ops::Range<u128>;
+
+/// The object field used to determine its shard.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ShardFieldSelector {
+    /// Shard by object UID (`metadata.uid`).
+    UID,
+    /// Shard by object namespace (`metadata.namespace`).
+    Namespace,
+}
+
+/// A shard selector that still needs at least one valid range.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Incomplete;
+
+/// A shard selector with a field selector and at least one valid range.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Complete;
+
+/// Selects shards by a field and one or more non-empty ranges.
+///
+/// Add a range to complete the selector before using it in watch parameters.
+///
+/// # Feature gate warning
+///
+/// The apiserver must support and enable `ShardedListAndWatch`. When the feature
+/// gate is disabled, the server silently ignores the selector: lists return all
+/// matching objects and watches return the full matching stream. Controller
+/// replicas requesting disjoint shards can therefore reconcile the same objects.
+/// Setting a selector does not detect or enforce server support.
+///
+/// See the [sharding guidance](https://kube.rs/controllers/scaling/#sharding)
+/// before relying on shard selection for controller partitioning.
+///
+/// ```
+/// use kube::core::params::{ShardFieldSelector, ShardSelector, WatchParams};
+///
+/// // Split the complete 64-bit hash space into two adjacent ranges.
+/// let midpoint = 0b1_u128 << 63;
+/// let hash_space_end = 0b1_u128 << 64;
+/// let selector = ShardSelector::new(ShardFieldSelector::UID)
+///     .range(0b0..midpoint)?
+///     .range(midpoint..hash_space_end)?;
+/// let wp = WatchParams::default().shard_selector(selector);
+/// # Ok::<(), kube::core::request::Error>(())
+/// ```
+///
+/// An incomplete selector cannot be used in watch parameters:
+///
+/// ```compile_fail
+/// use kube::core::params::{ShardFieldSelector, ShardSelector, WatchParams};
+///
+/// let selector = ShardSelector::new(ShardFieldSelector::UID);
+/// let wp = WatchParams::default().shard_selector(selector);
+/// ```
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShardSelector<State = Incomplete> {
+    field_selector: ShardFieldSelector,
+    ranges: Vec<ShardRange>,
+    state: std::marker::PhantomData<State>,
+}
+
+impl ShardSelector<Incomplete> {
+    /// Select this controller replica's share of the complete 64-bit hash space.
+    ///
+    /// `replicas` is the total controller replica count, shared by every instance.
+    /// `ordinal` is this instance's zero-based index in `0..replicas`, for example
+    /// its StatefulSet pod ordinal. Ranges are adjacent and differ in size by at
+    /// most one hash value. This does not guarantee equal object counts.
+    ///
+    /// Returns an error if `replicas` is zero or `ordinal` is outside `0..replicas`.
+    /// Use [`Self::new`] and [`Self::range`] for explicit ranges instead.
+    ///
+    /// ```
+    /// use kube::core::params::{ShardFieldSelector, ShardSelector, WatchParams};
+    ///
+    /// let selector = ShardSelector::for_replica(ShardFieldSelector::UID, 1, 3)?;
+    /// let params = WatchParams::default().shard_selector(selector);
+    /// # Ok::<(), kube::core::request::Error>(())
+    /// ```
+    pub fn for_replica(
+        field_selector: ShardFieldSelector,
+        ordinal: u32,
+        replicas: u32,
+    ) -> Result<ShardSelector<Complete>, Error> {
+        if replicas == 0 || ordinal >= replicas {
+            return Err(Error::Validation(
+                "The replica count must be non-zero and the ordinal must be less than the replica count"
+                    .into(),
+            ));
+        }
+        let hash_space_end = 1_u128 << 64;
+        let ordinal = u128::from(ordinal);
+        let replicas = u128::from(replicas);
+        let start = hash_space_end * ordinal / replicas;
+        let end = hash_space_end * (ordinal + 1) / replicas;
+        Self::new(field_selector).range(start..end)
+    }
+
+    /// Start a shard selector with the field used to determine shards.
+    #[must_use]
+    pub fn new(field_selector: ShardFieldSelector) -> Self {
+        Self {
+            field_selector,
+            ranges: vec![],
+            state: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<State> ShardSelector<State> {
+    /// Add a range, completing the selector if this is its first range.
+    ///
+    /// Returns an error if the range is empty or extends beyond the u64 hash space.
+    pub fn range(mut self, range: ShardRange) -> Result<ShardSelector<Complete>, Error> {
+        if range.is_empty() || range.end > (1_u128 << 64) {
+            return Err(Error::Validation(
+                "A shard range must have a start less than its end, with an end no greater than 2^64".into(),
+            ));
+        }
+        self.ranges.push(range);
+        Ok(ShardSelector {
+            field_selector: self.field_selector,
+            ranges: self.ranges,
+            state: std::marker::PhantomData,
+        })
+    }
+}
+
+impl ShardSelector<Complete> {
+    fn populate_qp(&self, qp: &mut form_urlencoded::Serializer<String>) {
+        let field = match self.field_selector {
+            ShardFieldSelector::UID => "object.metadata.uid",
+            ShardFieldSelector::Namespace => "object.metadata.namespace",
+        };
+        let ranges = self
+            .ranges
+            .iter()
+            .map(|range| {
+                format!(
+                    "shardRange({field}, '0x{:016x}', '0x{:016x}')",
+                    range.start, range.end
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" || ");
+        qp.append_pair("shardSelector", &ranges);
+    }
+}
+
 /// Common query parameters used in watch calls on collections
 #[derive(Clone, Debug, PartialEq)]
 pub struct WatchParams {
@@ -365,6 +538,17 @@ pub struct WatchParams {
     /// - `resourceVersionMatch` set to any other value or unset
     ///   Invalid error is returned.
     pub send_initial_events: bool,
+
+    /// Kubernetes 1.36 Sharded List/Watch selector.
+    ///
+    /// See <https://kubernetes.io/docs/reference/using-api/api-concepts/#sharded-list-and-watch>.
+    ///
+    /// Requires the apiserver's `ShardedListAndWatch` feature gate. If disabled,
+    /// the server ignores this selector and returns the full matching stream.
+    /// Replicas requesting disjoint shards may all reconcile the same objects.
+    /// See the [sharding guidance](https://kube.rs/controllers/scaling/#sharding)
+    /// and the warning on [`ShardSelector`].
+    pub shard_selector: Option<ShardSelector<Complete>>,
 }
 
 impl WatchParams {
@@ -396,6 +580,9 @@ impl WatchParams {
             qp.append_pair("sendInitialEvents", "true");
             qp.append_pair("resourceVersionMatch", "NotOlderThan");
         }
+        if let Some(selector) = &self.shard_selector {
+            selector.populate_qp(qp);
+        }
     }
 }
 
@@ -410,6 +597,9 @@ impl Default for WatchParams {
             field_selector: None,
             timeout: None,
             send_initial_events: false,
+            // alpha since 1.36 but feature gated, i.e., disabled by default
+            // 1.38 intends to move this into beta
+            shard_selector: None,
         }
     }
 }
@@ -424,6 +614,13 @@ impl Default for WatchParams {
 ///     .labels("kubernetes.io/lifecycle=spot");
 /// ```
 impl WatchParams {
+    /// Configure the shard selector using at least one valid shard range.
+    #[must_use]
+    pub fn shard_selector(mut self, selector: ShardSelector<Complete>) -> Self {
+        self.shard_selector = Some(selector);
+        self
+    }
+
     /// Configure the timeout for watch calls
     ///
     /// This limits the duration of the call, regardless of any activity or inactivity.
@@ -908,7 +1105,108 @@ pub enum PropagationPolicy {
 mod test {
     use crate::{Expression, Selector, params::WatchParams};
 
-    use super::{DeleteParams, ListParams, PatchParams};
+    use super::{Complete, DeleteParams, ListParams, PatchParams, ShardFieldSelector, ShardSelector};
+
+    #[test]
+    fn list_shard_selector_populates_query_parameter_on_every_page() {
+        for field in [ShardFieldSelector::UID, ShardFieldSelector::Namespace] {
+            let selector = ShardSelector::new(field)
+                .range(0..(1_u128 << 63))
+                .unwrap()
+                .range((1_u128 << 63)..(1_u128 << 64))
+                .unwrap();
+            let wp = WatchParams::default().shard_selector(selector.clone());
+            let mut watch_qp = form_urlencoded::Serializer::new(String::new());
+            wp.populate_qp(&mut watch_qp);
+            let watch_query = watch_qp.finish();
+            let expected = form_urlencoded::parse(watch_query.as_bytes())
+                .find(|(key, _)| key == "shardSelector")
+                .unwrap()
+                .1
+                .into_owned();
+
+            let lp = ListParams::default().shard_selector(selector).limit(1);
+            for page in [lp.clone(), lp.continue_token("next-page")] {
+                let mut qp = form_urlencoded::Serializer::new(String::new());
+                page.populate_qp(&mut qp);
+                let query = qp.finish();
+                assert_eq!(
+                    form_urlencoded::parse(query.as_bytes())
+                        .find(|(key, _)| key == "shardSelector")
+                        .unwrap()
+                        .1,
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shard_selector_for_replica_partitions_complete_hash_space() {
+        for field in [ShardFieldSelector::UID, ShardFieldSelector::Namespace] {
+            for replicas in [1, 2, 3, 7, 16] {
+                let mut previous_end = 0;
+                let min_size = (1_u128 << 64) / u128::from(replicas);
+                for ordinal in 0..replicas {
+                    let selector = ShardSelector::for_replica(field.clone(), ordinal, replicas).unwrap();
+                    assert_eq!(selector.field_selector, field);
+                    assert_eq!(selector.ranges.len(), 1);
+                    let range = &selector.ranges[0];
+                    assert_eq!(range.start, previous_end);
+                    let size = range.end - range.start;
+                    assert!(size == min_size || size == min_size + 1);
+                    previous_end = range.end;
+                }
+                assert_eq!(previous_end, 1_u128 << 64);
+            }
+        }
+    }
+
+    #[test]
+    fn shard_selector_for_replica_handles_largest_replica_count() {
+        let first = ShardSelector::for_replica(ShardFieldSelector::UID, 0, u32::MAX).unwrap();
+        let last = ShardSelector::for_replica(ShardFieldSelector::UID, u32::MAX - 1, u32::MAX).unwrap();
+        assert_eq!(first.ranges, vec![0..((1_u128 << 64) / u128::from(u32::MAX))]);
+        assert_eq!(last.ranges[0].end, 1_u128 << 64);
+        assert!(!last.ranges[0].is_empty());
+    }
+
+    #[test]
+    fn shard_selector_for_replica_rejects_invalid_ordinals_and_counts() {
+        for (ordinal, replicas) in [(0, 0), (1, 1), (3, 3), (4, 3), (u32::MAX, u32::MAX)] {
+            assert!(ShardSelector::for_replica(ShardFieldSelector::UID, ordinal, replicas).is_err());
+        }
+    }
+
+    #[test]
+    fn shard_selector_rejects_invalid_ranges() {
+        for range in [
+            0..0,
+            10..10,
+            std::ops::Range { start: 10, end: 5 },
+            0..((1_u128 << 64) + 1),
+        ] {
+            let selector = ShardSelector::new(ShardFieldSelector::UID);
+            assert!(selector.clone().range(range.clone()).is_err());
+            assert!(selector.range(0..10).unwrap().range(range).is_err());
+        }
+    }
+
+    #[test]
+    fn shard_selector_completes_and_preserves_ranges() {
+        for field in [ShardFieldSelector::UID, ShardFieldSelector::Namespace] {
+            let selector: ShardSelector<Complete> = ShardSelector::new(field.clone())
+                .range(0..1)
+                .unwrap()
+                .range(1..(1_u128 << 64))
+                .unwrap();
+            let wp = WatchParams::default().shard_selector(selector);
+            let selector = wp.shard_selector.unwrap();
+            assert_eq!(selector.field_selector, field);
+            assert_eq!(selector.ranges, vec![0..1, 1..(1_u128 << 64)]);
+        }
+    }
+
     #[test]
     fn delete_param_serialize() {
         let mut dp = DeleteParams::default();
@@ -974,5 +1272,44 @@ mod test {
         let wp = WatchParams::default().labels_from(&selector);
         let labels = wp.label_selector.unwrap();
         assert_eq!(labels, "env in (development,sandbox)");
+    }
+
+    #[test]
+    fn watch_shard_selector_populates_query_parameter() {
+        let midpoint = 1_u128 << 63;
+        let hash_space_end = 1_u128 << 64;
+        let selector = ShardSelector::new(ShardFieldSelector::UID)
+            .range(0..midpoint)
+            .unwrap()
+            .range(midpoint..hash_space_end)
+            .unwrap();
+        let wp = WatchParams::default().shard_selector(selector);
+        let mut qp = form_urlencoded::Serializer::new(String::new());
+        wp.populate_qp(&mut qp);
+        let query = qp.finish();
+        let shard_selector = form_urlencoded::parse(query.as_bytes())
+            .find(|(key, _)| key == "shardSelector")
+            .unwrap()
+            .1;
+        assert_eq!(
+            shard_selector,
+            "shardRange(object.metadata.uid, '0x0000000000000000', '0x8000000000000000') || shardRange(object.metadata.uid, '0x8000000000000000', '0x10000000000000000')"
+        );
+
+        let selector = ShardSelector::new(ShardFieldSelector::Namespace)
+            .range(0..1)
+            .unwrap();
+        let wp = WatchParams::default().shard_selector(selector);
+        let mut qp = form_urlencoded::Serializer::new(String::new());
+        wp.populate_qp(&mut qp);
+        let query = qp.finish();
+        let shard_selector = form_urlencoded::parse(query.as_bytes())
+            .find(|(key, _)| key == "shardSelector")
+            .unwrap()
+            .1;
+        assert_eq!(
+            shard_selector,
+            "shardRange(object.metadata.namespace, '0x0000000000000000', '0x0000000000000001')"
+        );
     }
 }
