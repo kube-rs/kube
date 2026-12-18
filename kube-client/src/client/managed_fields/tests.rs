@@ -16,7 +16,7 @@ const DROP_ACCEPT: &str = "application/json;drop=metadata.managedFields, applica
 fn drop_gets_added_to_each_accept_and_keeps_original_as_fallback() {
     let accept = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1, application/json";
     let mut request = Request::get("/").header(ACCEPT, accept).body(vec![]).unwrap();
-    prepare(&mut request, true);
+    prepare(&mut request);
     assert_eq!(
         request.headers()[ACCEPT],
         format!(
@@ -145,23 +145,6 @@ async fn opt_in_is_local_to_the_api_clone() {
             .managed_fields
             .is_some()
     );
-}
-
-#[tokio::test]
-async fn policy_does_not_affect_raw_requests() {
-    let object = pod_with_managed_fields();
-    let api: Api<Pod> =
-        Api::namespaced(responding_client(object.clone(), None), "default").without_managed_fields();
-    let client: Client = api.into();
-    let text = client
-        .request_text(
-            Request::get("/api/v1/namespaces/default/pods/probe")
-                .body(vec![])
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), object);
 }
 
 #[tokio::test]

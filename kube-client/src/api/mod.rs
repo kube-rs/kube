@@ -377,7 +377,7 @@ where
 
 impl<K> From<Api<K>> for Client {
     fn from(mut api: Api<K>) -> Self {
-        api.client.managed_fields = false;
+        api.client.drop_managed_fields = false;
         api.client
     }
 }
@@ -405,7 +405,7 @@ impl<K> Api<K> {
     /// ```
     #[must_use]
     pub fn without_managed_fields(mut self) -> Self {
-        self.client.managed_fields = true;
+        self.client.drop_managed_fields = true;
         self
     }
 }
@@ -427,7 +427,7 @@ impl<K> Debug for Api<K> {
             .field("client", &"...")
             .field("namespace", &namespace)
             .field("scope", &scope)
-            .field("drop_managed_fields", &client.managed_fields)
+            .field("drop_managed_fields", &client.drop_managed_fields)
             .finish()
     }
 }

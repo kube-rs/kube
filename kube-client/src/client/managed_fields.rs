@@ -3,10 +3,7 @@ use http::{Request, header::ACCEPT};
 #[cfg(test)] mod tests;
 
 /// Add the drop parameter while preserving the original representation as a fallback.
-pub(crate) fn prepare(request: &mut Request<Vec<u8>>, drop_managed_fields: bool) {
-    if !drop_managed_fields {
-        return;
-    }
+pub(super) fn prepare(request: &mut Request<Vec<u8>>) {
     // Preserve metadata-only negotiation, including its fallback representation.
     let accept = request
         .headers()

@@ -1053,7 +1053,10 @@ mod tests {
     use std::{collections::BTreeMap, time::Duration};
 
     use futures::StreamExt;
-    use k8s_openapi::{api::core::v1::ConfigMap, apimachinery::pkg::apis::meta::v1::ObjectMeta};
+    use k8s_openapi::{
+        api::core::v1::ConfigMap,
+        apimachinery::pkg::apis::meta::v1::{ListMeta, ObjectMeta},
+    };
     use kube_client::{
         api::{ObjectList, TypeMeta, WatchEvent, WatchParams},
         core::{
@@ -1083,6 +1086,22 @@ mod tests {
         }
     }
 
+    fn config_map_list(
+        items: Vec<ConfigMap>,
+        resource_version: &str,
+        continue_: Option<&str>,
+    ) -> ObjectList<ConfigMap> {
+        ObjectList {
+            types: TypeMeta::list::<ConfigMap>(),
+            metadata: ListMeta {
+                resource_version: Some(resource_version.to_string()),
+                continue_: continue_.map(String::from),
+                ..ListMeta::default()
+            },
+            items,
+        }
+    }
+
     #[tokio::test]
     async fn drop_managed_fields_behaviour_gets_propagated_through_watcher_cycles() {
         // Purpose of this test is to test [`kube_client/src/managed_fields`] on a higher
@@ -1107,15 +1126,12 @@ mod tests {
                 0 => {
                     assert!(query.contains("limit=1"));
                     assert!(!query.contains("continue="));
-                    let list = ObjectList::<ConfigMap>::with_items(vec![config_map("a", "10")])
-                        .metadata_version("10".to_string())
-                        .r#continue("next-page".to_string());
+                    let list = config_map_list(vec![config_map("a", "10")], "10", Some("next-page"));
                     serde_json::to_value(list)
                 }
                 1 => {
                     assert!(query.contains("continue=next-page"));
-                    let list = ObjectList::<ConfigMap>::with_items(vec![config_map("b", "10")])
-                        .metadata_version("10".to_string());
+                    let list = config_map_list(vec![config_map("b", "10")], "10", None);
                     serde_json::to_value(list)
                 }
                 2 => {
@@ -1132,8 +1148,7 @@ mod tests {
                     assert!(query.contains("limit=1"));
                     assert!(!query.contains("continue="));
                     assert!(!query.contains("watch=true"));
-                    let list = ObjectList::<ConfigMap>::with_items(vec![config_map("c", "20")])
-                        .metadata_version("20".to_string());
+                    let list = config_map_list(vec![config_map("c", "20")], "20", None);
                     serde_json::to_value(list)
                 }
                 4 => {

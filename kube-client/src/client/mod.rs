@@ -32,7 +32,7 @@ use crate::{Config, Error, Result, api::WatchEvent, config::Kubeconfig};
 mod auth;
 mod body;
 mod builder;
-pub(crate) mod managed_fields;
+mod managed_fields;
 pub use kube_core::discovery::v2::{
     APIGroupDiscovery, APIGroupDiscoveryList, APIResourceDiscovery, APISubresourceDiscovery,
     APIVersionDiscovery, GroupVersionKind as DiscoveryGroupVersionKind,
@@ -91,7 +91,7 @@ pub struct Client {
     // Opt-in to KEP-5958 Accept negotiation, set by Api::without_managed_fields.
     // Applied by request, request_status, and request_events (including watch streams).
     // Direct calls to send, request_text, and request_stream do not apply it.
-    pub(crate) managed_fields: bool,
+    pub(crate) drop_managed_fields: bool,
 }
 
 /// Represents a WebSocket connection.
@@ -170,7 +170,7 @@ impl Client {
             inner: Buffer::new(service, 1024),
             default_ns: default_namespace.into(),
             valid_until: None,
-            managed_fields: false,
+            drop_managed_fields: false,
         }
     }
 
@@ -288,7 +288,9 @@ impl Client {
     where
         T: DeserializeOwned,
     {
-        managed_fields::prepare(&mut request, self.managed_fields);
+        if self.drop_managed_fields {
+            managed_fields::prepare(&mut request);
+        }
         let text = self.request_text(request).await?;
 
         serde_json::from_str(&text).map_err(|e| {
@@ -330,7 +332,9 @@ impl Client {
     where
         T: DeserializeOwned,
     {
-        managed_fields::prepare(&mut request, self.managed_fields);
+        if self.drop_managed_fields {
+            managed_fields::prepare(&mut request);
+        }
         let text = self.request_text(request).await?;
         // It needs to be JSON:
         let v: Value = serde_json::from_str(&text).map_err(Error::SerdeError)?;
@@ -364,7 +368,9 @@ impl Client {
             .headers_mut()
             .entry(http::header::ACCEPT_ENCODING)
             .or_insert(http::HeaderValue::from_static("identity"));
-        managed_fields::prepare(&mut request, self.managed_fields);
+        if self.drop_managed_fields {
+            managed_fields::prepare(&mut request);
+        }
         let res = self.send(request.map(Body::from)).await?;
         let res = handle_api_errors(res).await?;
         // trace!("Streaming from {} -> {}", res.url(), res.status().as_str());
