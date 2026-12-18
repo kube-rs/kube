@@ -1,13 +1,15 @@
 //! API helpers for structured interaction with the Kubernetes API
 
 mod core_methods;
-#[cfg(feature = "ws")] mod remote_command;
+#[cfg(feature = "ws")]
+mod remote_command;
 use std::fmt::Debug;
 
 #[cfg(feature = "ws")]
 #[cfg_attr(docsrs, doc(cfg(feature = "ws")))]
 pub use remote_command::{AttachedProcess, TerminalSize};
-#[cfg(feature = "ws")] mod portforward;
+#[cfg(feature = "ws")]
+mod portforward;
 #[cfg(feature = "ws")]
 #[cfg_attr(docsrs, doc(cfg(feature = "ws")))]
 pub use portforward::Portforwarder;
@@ -385,6 +387,9 @@ impl<K> From<Api<K>> for Client {
 impl<K> Api<K> {
     /// Omit `metadata.managedFields` from resource responses (KEP-5958).
     ///
+    /// **IMPORTANT:** This is an alpha feature as of Kubernetes v1.38 and requires explicit _opt-in_
+    /// via feature flag (see [`ManagedFieldsOptOut`][managed-fields-opt-out] for more information).
+    ///
     /// Requests server-side omission. Servers without support may still return managed fields.
     /// Applies to lists, watches, write responses, and resource subresources;
     /// request bodies are unchanged. Clones and watchers inherit this flag and behaviour.
@@ -403,6 +408,8 @@ impl<K> Api<K> {
     /// # Ok(())
     /// # }
     /// ```
+    ///
+    /// [managed-fields-opt-out]: https://kubernetes.io/docs/reference/command-line-tools-reference/kube-apiserver/
     #[must_use]
     pub fn without_managed_fields(mut self) -> Self {
         self.client.drop_managed_fields = true;
