@@ -16,6 +16,7 @@ pub mod rustls_tls {
             danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
             verify_server_name,
         },
+        crypto::CryptoProvider,
         pki_types::{CertificateDer, InvalidDnsNameError, PrivateKeyDer, ServerName, UnixTime},
         server::ParsedCertificate,
     };
@@ -65,9 +66,11 @@ pub mod rustls_tls {
         accept_invalid: bool,
     ) -> Result<ClientConfig, Error> {
         let config_builder = if let Some(certs) = root_certs {
-            ClientConfig::builder()
+            let builder = ClientConfig::builder();
+            let verifier = CertificateAuthorityVerifier::new(certs, builder.crypto_provider().clone())?;
+            builder
                 .dangerous()
-                .with_custom_certificate_verifier(Arc::new(CertificateAuthorityVerifier::new(certs)?))
+                .with_custom_certificate_verifier(Arc::new(verifier))
         } else {
             // No CA was configured (e.g. the kubeconfig has no `certificate-authority`),
             // so defer to the trust store, mirroring how client-go leaves `RootCAs`
@@ -140,10 +143,11 @@ pub mod rustls_tls {
     }
 
     impl CertificateAuthorityVerifier {
-        fn new(root_certs: &[Vec<u8>]) -> Result<Self, Error> {
-            let inner = WebPkiServerVerifier::builder(Arc::new(root_store(root_certs)?))
-                .build()
-                .map_err(|e| Error::AddRootCertificate(Box::new(e)))?;
+        fn new(root_certs: &[Vec<u8>], provider: Arc<CryptoProvider>) -> Result<Self, Error> {
+            let inner =
+                WebPkiServerVerifier::builder_with_provider(Arc::new(root_store(root_certs)?), provider)
+                    .build()
+                    .map_err(|e| Error::AddRootCertificate(Box::new(e)))?;
             let certs = root_certs.iter().cloned().map(CertificateDer::from).collect();
             Ok(Self { inner, certs })
         }
@@ -530,7 +534,12 @@ AtYqqE0KncdhO+YjH+Mb8IOtLlw=
             let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
             let configured: Vec<Vec<u8>> = configured.iter().map(|pem| der(pem)).collect();
-            CertificateAuthorityVerifier::new(&configured)
+            // The provider kube's client config uses.
+            let provider = rustls_client_config(None, Some(&configured), false)
+                .unwrap()
+                .crypto_provider()
+                .clone();
+            CertificateAuthorityVerifier::new(&configured, provider)
                 .unwrap()
                 .verify_server_cert(
                     &CertificateDer::from(der(server)),
