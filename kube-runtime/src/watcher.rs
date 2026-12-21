@@ -168,8 +168,9 @@ enum State<K> {
     ///
     /// If the connection is disrupted then we propagate the error but try to restart the watch stream by
     /// returning to the `InitListed` state.
-    /// If we fall out of the K8s watch window then we propagate the error and fall back doing a re-list
-    /// with `Empty`.
+    /// If the API server reports an error for the watch (such as falling out of the K8s watch window) then
+    /// we propagate the error and fall back doing a re-list with `Empty`. Only a `429` keeps the resource
+    /// version.
     Watching {
         resource_version: String,
         #[educe(Debug(ignore))]
@@ -555,6 +556,41 @@ async fn with_idle_timeout<F: Future>(fut: F, timeout: Option<u32>) -> Option<F:
     }
 }
 
+/// HTTP status code of the `Status` that the API server returns when it throttles a request
+const TOO_MANY_REQUESTS: u16 = 429;
+
+/// Whether a watch that failed to start should be retried from the same resource version
+///
+/// This mirrors `isWatchErrorRetriable` in client-go: a throttled request and a refused connection
+/// (the API server is most likely not responding) say nothing about the resource version, so the
+/// watch can restart where it ended. Any other error falls back to a re-list.
+fn watch_start_error_keeps_resource_version(err: &ClientErr) -> bool {
+    match err {
+        ClientErr::Api(status) => status.code == TOO_MANY_REQUESTS,
+        ClientErr::Service(err) => error_chain_contains_connection_refused(err.as_ref()),
+        _ => false,
+    }
+}
+
+fn error_chain_contains_connection_refused(err: &(dyn std::error::Error + 'static)) -> bool {
+    // HTTP and TLS stacks nest a handful of errors. Stop if a custom `source`
+    // implementation cycles so a watch poll cannot stall.
+    const MAX_SOURCE_DEPTH: usize = 16;
+    let mut current = Some(err);
+    for _ in 0..MAX_SOURCE_DEPTH {
+        let Some(err) = current else {
+            return false;
+        };
+        if let Some(io_err) = err.downcast_ref::<std::io::Error>()
+            && io_err.kind() == std::io::ErrorKind::ConnectionRefused
+        {
+            return true;
+        }
+        current = err.source();
+    }
+    false
+}
+
 /// Progresses the watcher a single step, returning (event, state)
 ///
 /// This function should be trampolined: if event == `None`
@@ -706,9 +742,15 @@ where
                     } else {
                         debug!("watch initlist error: {err:?}");
                     }
-                    (Some(Err(Error::WatchStartFailed(err))), State::InitListed {
-                        resource_version,
-                    })
+                    // Like client-go, only retry the same resource version when the API server is
+                    // throttling us or is not reachable. For any other error the resource version
+                    // might never become servable again, so start over and re-list.
+                    let new_state = if watch_start_error_keeps_resource_version(&err) {
+                        State::InitListed { resource_version }
+                    } else {
+                        State::default()
+                    };
+                    (Some(Err(Error::WatchStartFailed(err))), new_state)
                 }
                 None => (None, State::InitListed { resource_version }),
             }
@@ -744,14 +786,17 @@ where
                 stream,
             }),
             Some(Ok(WatchEvent::Error(err))) => {
-                // HTTP GONE, means we have desynced and need to start over and re-list :(
-                let new_state = if err.code == 410 {
-                    State::default()
-                } else {
+                // HTTP GONE means we have desynced and need to start over and re-list :(
+                // Any other error is treated the same way, like client-go does: resuming from a
+                // resource version that the API server keeps failing on would stall the watcher
+                // until that version expires. Only throttling (429) keeps the resource version.
+                let new_state = if err.code == TOO_MANY_REQUESTS {
                     State::Watching {
                         resource_version,
                         stream,
                     }
+                } else {
+                    State::default()
                 };
                 if err.code == 403 {
                     warn!("watcher watchevent error 403: {err:?}");
@@ -841,8 +886,10 @@ where
 /// If the watch connection is interrupted, then `watcher` will attempt to restart the watch using the last
 /// [resource version](https://kubernetes.io/docs/reference/using-api/api-concepts/#efficient-detection-of-changes)
 /// that we have seen on the stream. If this is successful then the stream is simply resumed from where it left off.
-/// If this fails because the resource version is no longer valid then we start over with a new stream, starting with
-/// an [`Event::Init`]. The internals mechanics of recovery should be considered an implementation detail.
+/// If restarting the watch fails, or the API server reports an error on the stream (for example because the resource
+/// version is no longer valid), then we start over with a new stream, starting with an [`Event::Init`]. The exceptions
+/// are a `429 Too Many Requests`, and a refused connection when restarting the watch: both are retried from the same
+/// resource version. The internals mechanics of recovery should be considered an implementation detail.
 #[doc(alias = "informer")]
 pub fn watcher<K: Resource + Clone + DeserializeOwned + Debug + Send + 'static>(
     api: Api<K>,
@@ -915,8 +962,10 @@ where
 /// If the watch connection is interrupted, then `watcher` will attempt to restart the watch using the last
 /// [resource version](https://kubernetes.io/docs/reference/using-api/api-concepts/#efficient-detection-of-changes)
 /// that we have seen on the stream. If this is successful then the stream is simply resumed from where it left off.
-/// If this fails because the resource version is no longer valid then we start over with a new stream, starting with
-/// an [`Event::Init`]. The internals mechanics of recovery should be considered an implementation detail.
+/// If restarting the watch fails, or the API server reports an error on the stream (for example because the resource
+/// version is no longer valid), then we start over with a new stream, starting with an [`Event::Init`]. The exceptions
+/// are a `429 Too Many Requests`, and a refused connection when restarting the watch: both are retried from the same
+/// resource version. The internals mechanics of recovery should be considered an implementation detail.
 #[deprecated(
     since = "3.1.0",
     note = "Use `watcher(Api::<PartialObjectMeta<K>>::all(client), config)` instead. \
@@ -1131,8 +1180,10 @@ mod tests {
     #[tokio::test]
     async fn streaming_list_resync() {
         const LAST_VALID_RESOURCE_VERSION: &str = "5";
+        // Throttling is the only error event that keeps the resource version, see
+        // `watch_error_event_relists` for the others.
         let mut recoverable_err = Box::new(Status::default());
-        recoverable_err.code = 502;
+        recoverable_err.code = 429;
         recoverable_err.message = "some err".to_string();
         recoverable_err.reason = "Something went wrong".to_string();
         let api = TestMode::new(vec![], vec![
@@ -1167,7 +1218,7 @@ mod tests {
                     ]
                     .into(),
                 ),
-                // After an error we expect the watcher to request its last(latest) known
+                // After a 429 we expect the watcher to request its last(latest) known
                 // resource version to be queried again.
                 SequenceStep::List(
                     vec![Ok(WatchEvent::Modified(config_map(
@@ -1177,7 +1228,7 @@ mod tests {
                     .into(),
                 ),
             ]),
-            // After an error we expect the watcher to request its last(latest) known
+            // After a 429 we expect the watcher to request its last(latest) known
             // resource version to be queried again.
             Sequence::new(vec![SequenceStep::List(
                 vec![
@@ -1584,6 +1635,159 @@ mod tests {
                 assert!(!watch_params.send_initial_events);
             }
             _ => panic!("unexpected API call sequence"),
+        }
+    }
+
+    #[tokio::test]
+    async fn watch_error_event_relists() {
+        let mut internal_error = Box::new(Status::default());
+        internal_error.code = 500;
+        internal_error.message = "failed to serve the watch".to_string();
+        internal_error.reason = "InternalError".to_string();
+        let api = TestMode::new(
+            vec![
+                Ok(ResultPage::empty()
+                    .items(vec![config_map("a", "1")])
+                    .resource_version("1".into())
+                    .into()),
+                Ok(ResultPage::empty()
+                    .items(vec![config_map("a", "5")])
+                    .resource_version("7".into())
+                    .into()),
+            ],
+            vec![
+                Sequence::new(vec![SequenceStep::List(
+                    vec![
+                        Ok(WatchEvent::Modified(config_map("a", "5"))),
+                        Ok(WatchEvent::Error(internal_error)),
+                        // Never read: the watcher drops this stream after the error
+                        Ok(WatchEvent::Modified(config_map("stale", "6"))),
+                    ]
+                    .into(),
+                )]),
+                Sequence::new(vec![SequenceStep::List(
+                    vec![Ok(WatchEvent::Added(config_map("b", "8")))].into(),
+                )]),
+            ],
+        );
+
+        let config = Config::default();
+        let mut state = State::default();
+        for expected in [
+            "Init",
+            "InitApply(a)",
+            "InitDone",
+            "Apply(a)",
+            "error returned by apiserver during watch: failed to serve the watch: InternalError",
+            // Resuming from "5" could fail the same way until that version expires, so we list again
+            "Init",
+            "InitApply(a)",
+            "InitDone",
+            "Apply(b)",
+        ] {
+            let (event, next) = step(&api, &config, state).await;
+            state = next;
+            let repr = match &event {
+                Ok(event) => event.to_string(),
+                Err(err) => err.to_string(),
+            };
+            assert_eq!(repr, expected);
+        }
+
+        let records = api.get_recordings();
+        match &records[..] {
+            [
+                Recording::List(_),
+                Recording::Watch(_, first_version),
+                Recording::List(_),
+                Recording::Watch(_, second_version),
+            ] => {
+                assert_eq!(first_version, "1");
+                assert_eq!(second_version, "7");
+            }
+            _ => panic!("unexpected API call sequence {records:?}"),
+        }
+    }
+
+    type WatchStartError = fn() -> kube_client::Error;
+
+    /// Rejects every watch call with the error that the function builds
+    struct FailingWatchCall(WatchStartError);
+
+    impl ApiMode for FailingWatchCall {
+        type Value = ConfigMap;
+
+        fn list(
+            &self,
+            _lp: &ListParams,
+        ) -> impl Future<Output = kube_client::Result<ObjectList<ConfigMap>>> + Send {
+            // never called: a single step from `InitListed` only starts the watch
+            std::future::pending()
+        }
+
+        fn watch(
+            &self,
+            _wp: &WatchParams,
+            _version: &str,
+        ) -> impl Future<
+            Output = kube_client::Result<BoxStream<'static, kube_client::Result<WatchEvent<ConfigMap>>>>,
+        > + Send {
+            std::future::ready(Err((self.0)()))
+        }
+    }
+
+    #[tokio::test]
+    async fn watch_start_error_relists_unless_throttled_or_refused() {
+        /// Stands in for the connect error that the HTTP stack wraps around the `io::Error`
+        #[derive(Debug, thiserror::Error)]
+        #[error("client error (Connect)")]
+        struct ConnectError(#[source] std::io::Error);
+
+        fn api_error(code: u16) -> kube_client::Error {
+            let status = Status {
+                code,
+                ..Status::default()
+            };
+            kube_client::Error::Api(status.boxed())
+        }
+
+        fn service_error(kind: std::io::ErrorKind) -> kube_client::Error {
+            kube_client::Error::Service(Box::new(ConnectError(kind.into())))
+        }
+
+        let cases: [(&str, WatchStartError, bool); 5] = [
+            ("429", || api_error(429), true),
+            (
+                "connection refused",
+                || service_error(std::io::ErrorKind::ConnectionRefused),
+                true,
+            ),
+            ("500", || api_error(500), false),
+            ("410", || api_error(410), false),
+            (
+                "connection reset",
+                || service_error(std::io::ErrorKind::ConnectionReset),
+                false,
+            ),
+        ];
+        for (name, watch_error, keeps_resource_version) in cases {
+            let state = State::InitListed {
+                resource_version: "5".into(),
+            };
+            let (event, state) =
+                step_trampolined(&FailingWatchCall(watch_error), &Config::default(), state).await;
+            assert!(
+                matches!(event, Some(Err(Error::WatchStartFailed(_)))),
+                "{name}: got {event:?}"
+            );
+            if keeps_resource_version {
+                assert!(
+                    matches!(&state, State::InitListed { resource_version } if resource_version == "5"),
+                    "{name}: got {state:?}"
+                );
+            } else {
+                assert!(matches!(state, State::Empty), "{name}: got {state:?}");
+            }
         }
     }
 
