@@ -90,3 +90,7 @@ name = "parking_lot_core"
 name = "lock_api"
 [[bans.skip]]
 name = "redox_syscall"
+
+[[bans.skip]]
+# pulled in from a few places deep in the tree
+name = "windows-link"
