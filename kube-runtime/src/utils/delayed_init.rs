@@ -1,8 +1,7 @@
-use std::{fmt::Debug, sync::Mutex, task::Poll};
+use std::fmt::Debug;
 
-use futures::{FutureExt, channel};
+use futures::{FutureExt, channel, future::Shared};
 use thiserror::Error;
-use tracing::trace;
 
 /// The sending counterpart to a [`DelayedInit`]
 pub struct Initializer<T>(channel::oneshot::Sender<T>);
@@ -27,21 +26,14 @@ impl<T> Debug for Initializer<T> {
 /// the value produced is retained for subsequent calls to [`Self::get`].
 #[derive(Debug)]
 pub struct DelayedInit<T> {
-    state: Mutex<ReceiverState<T>>,
+    rx: Shared<channel::oneshot::Receiver<T>>,
 }
-#[derive(Debug)]
-enum ReceiverState<T> {
-    Waiting(channel::oneshot::Receiver<T>),
-    Ready(Result<T, InitDropped>),
-}
-impl<T> DelayedInit<T> {
+impl<T: Clone> DelayedInit<T> {
     /// Returns an empty `DelayedInit` that has no value, along with a linked [`Initializer`]
     #[must_use]
     pub fn new() -> (Initializer<T>, Self) {
         let (tx, rx) = channel::oneshot::channel();
-        (Initializer(tx), DelayedInit {
-            state: Mutex::new(ReceiverState::Waiting(rx)),
-        })
+        (Initializer(tx), DelayedInit { rx: rx.shared() })
     }
 }
 impl<T: Clone + Send + Sync> DelayedInit<T> {
@@ -54,43 +46,7 @@ impl<T: Clone + Send + Sync> DelayedInit<T> {
     ///
     /// Fails if the associated [`Initializer`] has been dropped before calling [`Initializer::init`].
     pub async fn get(&self) -> Result<T, InitDropped> {
-        Get(self).await
-    }
-}
-
-// Using a manually implemented future because we don't want to hold the lock across poll calls
-// since that would mean that an unpolled writer would stall all other tasks from being able to poll it
-struct Get<'a, T>(&'a DelayedInit<T>);
-impl<T> Future for Get<'_, T>
-where
-    T: Clone,
-{
-    type Output = Result<T, InitDropped>;
-
-    #[tracing::instrument(name = "DelayedInit::get", level = "trace", skip(self, cx))]
-    fn poll(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Self::Output> {
-        let mut state = self.0.state.lock().unwrap();
-        trace!("got lock lock");
-        match &mut *state {
-            ReceiverState::Waiting(rx) => {
-                trace!("channel still active, polling");
-                if let Poll::Ready(value) = rx.poll_unpin(cx).map_err(|_| InitDropped) {
-                    trace!("got value on slow path, memoizing");
-                    *state = ReceiverState::Ready(value.clone());
-                    Poll::Ready(value)
-                } else {
-                    trace!("channel is still pending");
-                    Poll::Pending
-                }
-            }
-            ReceiverState::Ready(v) => {
-                trace!("slow path but value was already initialized, another writer already initialized");
-                Poll::Ready(v.clone())
-            }
-        }
+        self.rx.clone().await.map_err(|_| InitDropped)
     }
 }
 
@@ -100,10 +56,11 @@ pub struct InitDropped;
 
 #[cfg(test)]
 mod tests {
-    use std::{pin::pin, task::Poll};
+    use std::{pin::pin, sync::Arc, task::Poll, time::Duration};
 
     use super::DelayedInit;
     use futures::poll;
+    use tokio::time::timeout;
     use tracing::Level;
     use tracing_subscriber::util::SubscriberInitExt;
 
@@ -167,5 +124,22 @@ mod tests {
         assert_eq!(poll!(get3), Poll::Ready(Ok(1)));
         assert_eq!(poll!(get2), Poll::Ready(Ok(1)));
         assert_eq!(poll!(get1), Poll::Ready(Ok(1)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn must_wake_every_waiting_reader_on_init() {
+        let _tracing = setup_tracing();
+        let (tx, rx) = DelayedInit::<u8>::new();
+        let rx = Arc::new(rx);
+        let readers = [0, 1, 2].map(|_| {
+            let rx = Arc::clone(&rx);
+            tokio::spawn(async move { rx.get().await })
+        });
+        tokio::task::yield_now().await;
+        tx.init(1);
+        for (index, reader) in readers.into_iter().enumerate() {
+            let woken = timeout(Duration::from_secs(1), reader).await;
+            assert!(woken.is_ok(), "reader {index} wasn't woken by init");
+        }
     }
 }

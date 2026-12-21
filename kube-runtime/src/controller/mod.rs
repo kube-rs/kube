@@ -130,7 +130,9 @@ impl Action {
 ///
 /// NOTE: The reason is ignored for comparison purposes. This means that, for example,
 /// an object can only occupy one scheduler slot, even if it has been scheduled for multiple reasons.
-/// In this case, only *the first* reason is stored.
+/// In this case, the stored reason is the one from the request that set the scheduled time:
+/// a new request replaces it if it is due no later than that time, and is dropped otherwise.
+/// Requests for an object that is already due and waiting to start are dropped.
 #[derive(Educe)]
 #[educe(
     Debug(bound("K::DynamicType: Debug")),
@@ -1420,7 +1422,8 @@ where
     /// Start a graceful shutdown when `trigger` resolves. Once a graceful shutdown has been initiated:
     ///
     /// - No new reconciliations are started from the scheduler
-    /// - The underlying Kubernetes watch is terminated
+    /// - No new events are read from the underlying Kubernetes watches. Their connections
+    ///   are closed once the [`Stream`] returned by [`Controller::run`] is dropped
     /// - All running reconciliations are allowed to finish
     /// - [`Controller::run`]'s [`Stream`] terminates once all running reconciliations are done.
     ///
@@ -1476,6 +1479,7 @@ where
     /// NOTE: [`Controller::run`] terminates as soon as a forceful shutdown is requested, but leaves the reconcilers running
     /// in the background while they terminate. This will block [`tokio::runtime::Runtime`] termination until they actually terminate,
     /// unless you run [`std::process::exit`] afterwards.
+    #[cfg(all(any(unix, windows), not(target_os = "emscripten")))]
     #[must_use]
     pub fn shutdown_on_signal(mut self) -> Self {
         async fn shutdown_signal() {
@@ -1676,5 +1680,32 @@ mod tests {
         .await
         .expect("applier cleanup timeout expired, individual reconciler likely deadlocked?")
         .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn applier_must_not_starve_other_store_waiters() {
+        let (store_rx, mut store_tx) = reflector::store::<ConfigMap>();
+        let waiter = tokio::spawn({
+            let store = store_rx.clone();
+            async move { store.wait_until_ready().await }
+        });
+        let (_queue_tx, queue_rx) = futures::channel::mpsc::unbounded::<ObjectRef<ConfigMap>>();
+        let applier = applier(
+            |_obj, _| Box::pin(async move { Ok(Action::await_change()) }),
+            |_: Arc<ConfigMap>, _: &Infallible, _| Action::await_change(),
+            Arc::new(()),
+            store_rx,
+            queue_rx.map(Result::<_, Infallible>::Ok),
+            Config::default(),
+        );
+        let running = tokio::spawn(applier.for_each(|_| async {}));
+        tokio::task::yield_now().await;
+        store_tx.apply_watcher_event(&watcher::Event::InitDone);
+        let woken = timeout(Duration::from_secs(1), waiter).await;
+        assert!(
+            woken.is_ok(),
+            "the store's waiter wasn't woken while the applier ran"
+        );
+        running.abort();
     }
 }

@@ -95,11 +95,9 @@ where
         }
         let slots = this.slots;
         let scheduler = &mut this.scheduler;
-        let has_active_slots = match slots.poll_next_unpin(cx) {
-            Poll::Ready(Some(result)) => return Poll::Ready(Some(Ok(result))),
-            Poll::Ready(None) => false,
-            Poll::Pending => true,
-        };
+        if let Poll::Ready(Some(result)) = slots.poll_next_unpin(cx) {
+            return Poll::Ready(Some(Ok(result)));
+        }
         match this.ready_to_execute_after.poll(cx) {
             Poll::Ready(Ok(())) => *this.is_ready_to_execute = true,
             Poll::Ready(Err(err)) => {
@@ -117,6 +115,7 @@ where
                 || !*this.is_ready_to_execute
             {
                 match scheduler.as_mut().hold().poll_next_unpin(cx) {
+                    Poll::Ready(None) if slots.len() == 0 => break Poll::Ready(None),
                     Poll::Pending | Poll::Ready(None) => break Poll::Pending,
                     // The above future never returns Poll::Ready(Some(_)).
                     Poll::Ready(_) => unreachable!(),
@@ -140,7 +139,7 @@ where
                     cx.waker().wake_by_ref();
                 }
                 Poll::Ready(None) => {
-                    break if has_active_slots {
+                    break if slots.len() > 0 {
                         // We're done listening for new messages, but still have some that
                         // haven't finished quite yet
                         Poll::Pending
@@ -367,6 +366,64 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn runner_should_terminate_if_scheduler_ends_before_readiness() {
+        // Regression test for https://github.com/kube-rs/kube/issues/2176
+        let (_delayed_init, ready) = DelayedInit::<()>::new();
+        let mut runner = Box::pin(
+            Runner::new(
+                // A message is queued, but the scheduler shuts immediately before it is run
+                scheduler(stream::iter([ScheduleRequest {
+                    message: (),
+                    run_at: Instant::now(),
+                }])),
+                0,
+                |()| {
+                    panic!("run_msg should never be invoked if the readiness gate never opens");
+                    // It's "useless", but it helps to direct rustc to the correct types
+                    #[allow(unreachable_code)]
+                    std::future::ready(())
+                },
+            )
+            .delay_tasks_until(ready.get()),
+        );
+        assert!(
+            timeout(Duration::from_secs(1), runner.next())
+                .await
+                .expect("runner should terminate with the scheduler, even if it never became ready")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn runner_should_finish_tasks_started_while_scheduler_shuts_down() {
+        let (sched_tx, sched_rx) = mpsc::unbounded();
+        sched_tx
+            .unbounded_send(ScheduleRequest {
+                message: 1u8,
+                run_at: Instant::now(),
+            })
+            .unwrap();
+        let mut sched_tx = Some(sched_tx);
+        let runner = Runner::new(scheduler(sched_rx), 0, |msg: &u8| {
+            // Shut the scheduler down as soon as the task has been started
+            drop(sched_tx.take());
+            let msg = *msg;
+            Box::pin(async move {
+                // Ensure that the task is still running after its first poll
+                yield_now().await;
+                msg
+            })
+        });
+        assert_eq!(
+            timeout(Duration::from_secs(1), runner.try_collect::<Vec<_>>())
+                .await
+                .expect("runner should terminate once its tasks have finished")
+                .unwrap(),
+            vec![1]
+        );
+    }
+
     // A Future that is Ready after the specified duration from its initialization.
     struct DurationalFuture {
         start: Instant,
@@ -478,6 +535,10 @@ mod tests {
         // Drop the sender to test that we stop the runner when the requests
         // stream finishes.
         drop(sched_tx);
+        // The task that is already running must be allowed to finish first...
         assert_eq!(poll!(runner.as_mut()), Poll::Pending);
+        // ... and then the runner terminates
+        advance(Duration::from_secs(3)).await;
+        assert_eq!(poll!(runner.as_mut()), Poll::Ready(()));
     }
 }

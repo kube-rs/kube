@@ -346,7 +346,9 @@ where
         connector.set_write_timeout(config.write_timeout);
         connector.set_reset_reader_on_write(config.reset_reader_on_write);
 
-        hyper_util::client::legacy::Builder::new(executor).build(connector)
+        hyper_util::client::legacy::Builder::new(executor)
+            .pool_timer(hyper_util::rt::TokioTimer::new())
+            .build(connector)
     };
 
     let stack = ServiceBuilder::new().layer(config.base_uri_layer()).into_inner();

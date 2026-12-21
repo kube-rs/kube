@@ -70,7 +70,12 @@ async fn main() -> anyhow::Result<()> {
         let mut tar = pods
             .exec("example", vec!["tar", "xf", "-", "-C", "/"], &ap)
             .await?;
-        tar.stdin().unwrap().write_all(&data).await?;
+        let mut stdin = tar.stdin().unwrap();
+        stdin.write_all(&data).await?;
+        // Dropping the writer does not close stdin; shut it down so tar sees EOF.
+        stdin.shutdown().await?;
+        // Wait for tar to finish; dropping `tar` would abort the transfer.
+        tar.join().await?;
     }
 
     // Check that the file was written
