@@ -449,7 +449,8 @@ pub mod conditions {
                     && let Some(lbs) = &s.load_balancer
                     && let Some(ings) = &lbs.ingress
                 {
-                    return ings.iter().all(|ip| ip.ip.is_some() || ip.hostname.is_some());
+                    return !ings.is_empty()
+                        && ings.iter().all(|ip| ip.ip.is_some() || ip.hostname.is_some());
                 }
             }
             false
@@ -465,7 +466,7 @@ pub mod conditions {
                 && let Some(lbs) = &s.load_balancer
                 && let Some(ings) = &lbs.ingress
             {
-                return ings.iter().all(|ip| ip.ip.is_some() || ip.hostname.is_some());
+                return !ings.is_empty() && ings.iter().all(|ip| ip.ip.is_some() || ip.hostname.is_some());
             }
             false
         }
@@ -1560,6 +1561,101 @@ pub mod conditions {
         }
 
         #[test]
+        /// fail if loadbalancer service has an empty ingress list
+        fn service_lb_provisioned_empty_ingress() {
+            use super::{Condition, Service, is_service_loadbalancer_provisioned};
+
+            let service = r"
+                apiVersion: v1
+                kind: Service
+                metadata:
+                  name: test
+                spec:
+                  selector:
+                    app.kubernetes.io/name: test
+                  type: LoadBalancer
+                  ports:
+                    - protocol: TCP
+                      port: 80
+                      targetPort: 9376
+                  clusterIP: 10.0.171.239
+                status:
+                  loadBalancer:
+                    ingress: []
+            ";
+
+            let s: Service = serde_saphyr::from_str(service).unwrap();
+            assert_eq!(
+                s.status
+                    .as_ref()
+                    .and_then(|st| st.load_balancer.as_ref())
+                    .and_then(|lb| lb.ingress.as_deref()),
+                Some(&[][..])
+            );
+            assert!(!is_service_loadbalancer_provisioned().matches_object(Some(&s)))
+        }
+
+        #[test]
+        /// fail if loadbalancer service has mixed provisioned and empty ingress entries
+        fn service_lb_provisioned_mixed_empty_entry() {
+            use super::{Condition, is_service_loadbalancer_provisioned};
+
+            let service = r"
+                apiVersion: v1
+                kind: Service
+                metadata:
+                  name: test
+                spec:
+                  selector:
+                    app.kubernetes.io/name: test
+                  type: LoadBalancer
+                  ports:
+                    - protocol: TCP
+                      port: 80
+                      targetPort: 9376
+                  clusterIP: 10.0.171.239
+                status:
+                  loadBalancer:
+                    ingress:
+                      - ip: 192.0.2.127
+                      - {}
+            ";
+
+            let s = serde_saphyr::from_str(service).unwrap();
+            assert!(!is_service_loadbalancer_provisioned().matches_object(Some(&s)))
+        }
+
+        #[test]
+        /// pass if loadbalancer service has multiple provisioned ingress entries
+        fn service_lb_provisioned_multiple_ok() {
+            use super::{Condition, is_service_loadbalancer_provisioned};
+
+            let service = r"
+                apiVersion: v1
+                kind: Service
+                metadata:
+                  name: test
+                spec:
+                  selector:
+                    app.kubernetes.io/name: test
+                  type: LoadBalancer
+                  ports:
+                    - protocol: TCP
+                      port: 80
+                      targetPort: 9376
+                  clusterIP: 10.0.171.239
+                status:
+                  loadBalancer:
+                    ingress:
+                      - ip: 192.0.2.127
+                      - hostname: example.exposed.service
+            ";
+
+            let s = serde_saphyr::from_str(service).unwrap();
+            assert!(is_service_loadbalancer_provisioned().matches_object(Some(&s)))
+        }
+
+        #[test]
         /// pass if service is not a loadbalancer
         fn service_lb_provisioned_not_loadbalancer() {
             use super::{Condition, is_service_loadbalancer_provisioned};
@@ -1694,6 +1790,119 @@ pub mod conditions {
 
             let i = serde_saphyr::from_str(ingress).unwrap();
             assert!(!is_ingress_provisioned().matches_object(Some(&i)))
+        }
+
+        #[test]
+        /// fail if ingress has an empty ingress list
+        fn ingress_provisioned_empty_ingress() {
+            use super::{Condition, Ingress, is_ingress_provisioned};
+
+            let ingress = r#"
+                apiVersion: networking.k8s.io/v1
+                kind: Ingress
+                metadata:
+                  name: test
+                  namespace: default
+                  resourceVersion: "1401"
+                  uid: d653ee4d-0adb-40d9-b03c-7f84f35d4a67
+                spec:
+                  ingressClassName: nginx
+                  rules:
+                  - host: httpbin.local
+                    http:
+                      paths:
+                      - path: /
+                        backend:
+                          service:
+                            name: httpbin
+                            port:
+                              number: 80
+                status:
+                  loadBalancer:
+                    ingress: []
+            "#;
+
+            let i: Ingress = serde_saphyr::from_str(ingress).unwrap();
+            assert_eq!(
+                i.status
+                    .as_ref()
+                    .and_then(|st| st.load_balancer.as_ref())
+                    .and_then(|lb| lb.ingress.as_deref()),
+                Some(&[][..])
+            );
+            assert!(!is_ingress_provisioned().matches_object(Some(&i)))
+        }
+
+        #[test]
+        /// fail if ingress has mixed provisioned and empty ingress entries
+        fn ingress_provisioned_mixed_empty_entry() {
+            use super::{Condition, is_ingress_provisioned};
+
+            let ingress = r#"
+                apiVersion: networking.k8s.io/v1
+                kind: Ingress
+                metadata:
+                  name: test
+                  namespace: default
+                  resourceVersion: "1401"
+                  uid: d653ee4d-0adb-40d9-b03c-7f84f35d4a67
+                spec:
+                  ingressClassName: nginx
+                  rules:
+                  - host: httpbin.local
+                    http:
+                      paths:
+                      - path: /
+                        backend:
+                          service:
+                            name: httpbin
+                            port:
+                              number: 80
+                status:
+                  loadBalancer:
+                    ingress:
+                      - ip: 10.89.7.3
+                      - {}
+            "#;
+
+            let i = serde_saphyr::from_str(ingress).unwrap();
+            assert!(!is_ingress_provisioned().matches_object(Some(&i)))
+        }
+
+        #[test]
+        /// pass if ingress has multiple provisioned ingress entries
+        fn ingress_provisioned_multiple_ok() {
+            use super::{Condition, is_ingress_provisioned};
+
+            let ingress = r#"
+                apiVersion: networking.k8s.io/v1
+                kind: Ingress
+                metadata:
+                  name: test
+                  namespace: default
+                  resourceVersion: "1401"
+                  uid: d653ee4d-0adb-40d9-b03c-7f84f35d4a67
+                spec:
+                  ingressClassName: nginx
+                  rules:
+                  - host: httpbin.local
+                    http:
+                      paths:
+                      - path: /
+                        backend:
+                          service:
+                            name: httpbin
+                            port:
+                              number: 80
+                status:
+                  loadBalancer:
+                    ingress:
+                      - ip: 10.89.7.3
+                      - hostname: example.exposed.service
+            "#;
+
+            let i = serde_saphyr::from_str(ingress).unwrap();
+            assert!(is_ingress_provisioned().matches_object(Some(&i)))
         }
 
         #[test]
