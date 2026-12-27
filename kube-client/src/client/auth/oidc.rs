@@ -461,9 +461,8 @@ impl Refresher {
     }
 }
 
-/// Build the discovery URL for `issuer`, trimming exactly one trailing slash (as
-/// client-go does) so that an `idp-issuer-url` configured with a trailing `/` does not
-/// produce `https://host//.well-known/...`, which some IdPs answer 404.
+/// Build the OIDC discovery URL, trimming a single trailing slash from `issuer`
+/// so an `idp-issuer-url` with a trailing `/` does not hit a doubled-slash path.
 fn discovery_url(issuer: &str) -> Result<Uri, http::uri::InvalidUri> {
     let issuer = issuer.strip_suffix('/').unwrap_or(issuer);
     format!("{issuer}/.well-known/openid-configuration").parse()
@@ -487,15 +486,13 @@ mod tests {
 
     #[test]
     fn discovery_url_trims_only_one_trailing_slash() {
-        // Parity with client-go's strings.TrimSuffix: only one slash is trimmed.
+        // Only one trailing slash is trimmed.
         let url = discovery_url("https://host///").expect("valid issuer");
         assert_eq!(url.to_string(), "https://host///.well-known/openid-configuration");
     }
 
     #[test]
     fn discovery_url_error_parity_for_non_url_string() {
-        // Parity with the previous inline parse: a non-URL issuer still fails the
-        // Uri parse with the same error.
         discovery_url("some_issuer").expect_err("non-URL issuer fails to parse");
     }
 
