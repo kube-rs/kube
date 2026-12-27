@@ -356,7 +356,8 @@ impl Refresher {
             return Ok(endpoint);
         }
 
-        let discovery = format!("{}/.well-known/openid-configuration", self.issuer).parse::<Uri>()?;
+        let discovery = discovery_url(&self.issuer)?;
+
         let response = self.https_client.get(discovery).await?;
 
         if response.status().is_success() {
@@ -460,9 +461,43 @@ impl Refresher {
     }
 }
 
+/// Build the discovery URL for `issuer`, trimming exactly one trailing slash (as
+/// client-go does) so that an `idp-issuer-url` configured with a trailing `/` does not
+/// produce `https://host//.well-known/...`, which some IdPs answer 404.
+fn discovery_url(issuer: &str) -> Result<Uri, http::uri::InvalidUri> {
+    let issuer = issuer.strip_suffix('/').unwrap_or(issuer);
+    format!("{issuer}/.well-known/openid-configuration").parse()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_url_trims_one_trailing_slash() {
+        let url = discovery_url("https://host/").expect("valid issuer");
+        assert_eq!(url.to_string(), "https://host/.well-known/openid-configuration");
+    }
+
+    #[test]
+    fn discovery_url_without_trailing_slash_unchanged() {
+        let url = discovery_url("https://host").expect("valid issuer");
+        assert_eq!(url.to_string(), "https://host/.well-known/openid-configuration");
+    }
+
+    #[test]
+    fn discovery_url_trims_only_one_trailing_slash() {
+        // Parity with client-go's strings.TrimSuffix: only one slash is trimmed.
+        let url = discovery_url("https://host///").expect("valid issuer");
+        assert_eq!(url.to_string(), "https://host///.well-known/openid-configuration");
+    }
+
+    #[test]
+    fn discovery_url_error_parity_for_non_url_string() {
+        // Parity with the previous inline parse: a non-URL issuer still fails the
+        // Uri parse with the same error.
+        discovery_url("some_issuer").expect_err("non-URL issuer fails to parse");
+    }
 
     #[test]
     fn token_valid() {
