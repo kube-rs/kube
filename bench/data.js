@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797452232710,
+  "lastUpdate": 1798624837030,
   "repoUrl": "https://github.com/kube-rs/kube",
   "entries": {
     "Benchmark": [
@@ -13784,6 +13784,105 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/kube-rs/kube/commit/5bb9cab313edacde5242169204b859354b786180"
         },
         "date": 1797452231565,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "init_listwatch - peak_bytes",
+            "value": 55194739,
+            "unit": "bytes"
+          },
+          {
+            "name": "init_listwatch - total_allocated",
+            "value": 76715208,
+            "unit": "bytes"
+          },
+          {
+            "name": "init_listwatch - alloc_count",
+            "value": 578025,
+            "unit": "allocations"
+          },
+          {
+            "name": "steady_state - peak_bytes",
+            "value": 71381306,
+            "unit": "bytes"
+          },
+          {
+            "name": "steady_state - total_allocated",
+            "value": 109519324,
+            "unit": "bytes"
+          },
+          {
+            "name": "steady_state - alloc_count",
+            "value": 799023,
+            "unit": "allocations"
+          },
+          {
+            "name": "relist - peak_bytes",
+            "value": 99797406,
+            "unit": "bytes"
+          },
+          {
+            "name": "relist - total_allocated",
+            "value": 174518732,
+            "unit": "bytes"
+          },
+          {
+            "name": "relist - alloc_count",
+            "value": 1189037,
+            "unit": "allocations"
+          },
+          {
+            "name": "init_without_modify - peak_bytes",
+            "value": 141298940,
+            "unit": "bytes"
+          },
+          {
+            "name": "init_without_modify - total_allocated",
+            "value": 205865104,
+            "unit": "bytes"
+          },
+          {
+            "name": "init_without_modify - alloc_count",
+            "value": 1298022,
+            "unit": "allocations"
+          },
+          {
+            "name": "init_with_modify - peak_bytes",
+            "value": 134853556,
+            "unit": "bytes"
+          },
+          {
+            "name": "init_with_modify - total_allocated",
+            "value": 162895104,
+            "unit": "bytes"
+          },
+          {
+            "name": "init_with_modify - alloc_count",
+            "value": 1058023,
+            "unit": "allocations"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "82106086+Otterpohl@users.noreply.github.com",
+            "name": "Tristan Otterpohl",
+            "username": "Otterpohl"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e80cf52a1f6b67e3172a0b9c1d68b7111223040e",
+          "message": "fix(oidc): trim trailing slash from idp-issuer-url before building the discovery URL (#2203)\n\n* fix(oidc): trim trailing slash from idp-issuer-url before building the discovery URL\n\nAn idp-issuer-url configured with a trailing slash produced a discovery\nURL like https://host//.well-known/openid-configuration, which IdPs such\nas Dex answer with 404, breaking id-token refresh. Trim exactly one\ntrailing slash, matching client-go's strings.TrimSuffix behavior.\n\nFixes kube-rs/kube#2202\n\nSigned-off-by: Tristan Otterpohl <tristan.otterpohl@outlook.com>\n\n* fix(oidc): shorten discovery URL comments per review\n\nSigned-off-by: Tristan Otterpohl <tristan.otterpohl@outlook.com>\n\n---------\n\nSigned-off-by: Tristan Otterpohl <tristan.otterpohl@outlook.com>",
+          "timestamp": "2026-12-30T09:58:44Z",
+          "tree_id": "0555a7e39939a2561ad8c0b96227cf59b55f0f1f",
+          "url": "https://github.com/kube-rs/kube/commit/e80cf52a1f6b67e3172a0b9c1d68b7111223040e"
+        },
+        "date": 1798624835786,
         "tool": "customSmallerIsBetter",
         "benches": [
           {
