@@ -590,15 +590,23 @@ async fn handle_api_errors(res: Response<Body>) -> Result<Response<Body>> {
         let text = String::from_utf8(body_bytes.to_vec()).map_err(Error::FromUtf8)?;
         // Print better debug when things do fail
         // trace!("Parsing error: {}", text);
-        if let Ok(status) = serde_json::from_str::<Status>(&text) {
+        // Every `Status` field is optional, so any JSON object deserializes into
+        // one. A JSON error that isn't a `Status` (such as a Google API error
+        // from a gateway in front of the apiserver) comes out empty, and is
+        // reconstructed from the text below instead.
+        if let Some(status) = serde_json::from_str::<Status>(&text)
+            .ok()
+            .filter(|status| *status != Status::default())
+        {
             tracing::debug!("Unsuccessful: {status:?}");
             Err(Error::Api(status.boxed()))
         } else {
             // Not every error response is a JSON `Status`. A proxy, ingress
             // controller, or a bare API path that doesn't exist (e.g. a CRD
-            // that isn't installed yet) can return a plain-text or HTML body
-            // instead. This is routine rather than exceptional, so it's
-            // logged at `debug` like the parsed case above rather than `warn`.
+            // that isn't installed yet) can return a plain-text, HTML or
+            // non-`Status` JSON body instead. This is routine rather than
+            // exceptional, so it's logged at `debug` like the parsed case
+            // above rather than `warn`.
             let text = text.trim();
             tracing::debug!("Unsuccessful data error parse: {text}");
             let status = Status::failure(text, "Failed to parse error data").with_code(status.as_u16());
@@ -886,6 +894,47 @@ mod tests {
         assert_eq!(status.code, 404);
         assert_eq!(status.reason, "Failed to parse error data");
         assert_eq!(status.message, "404 page not found");
+        spawned.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_json_error_response_that_is_not_a_status_is_reconstructed() {
+        let (mock_service, handle) = mock::pair::<Request<Body>, Response<Body>>();
+        let body = serde_json::json!({
+            "error": {
+                "code": 403,
+                "message": "Permission denied on resource",
+                "status": "PERMISSION_DENIED"
+            }
+        });
+        let spawned = tokio::spawn(async move {
+            let mut handle = pin!(handle);
+            let (_request, send) = handle.next_request().await.expect("service not called");
+            // A gateway in front of the apiserver can answer with its own JSON
+            // error, which has none of the `Status` fields.
+            send.send_response(
+                Response::builder()
+                    .status(http::StatusCode::FORBIDDEN)
+                    .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                    .unwrap(),
+            );
+        });
+
+        let pods: Api<Pod> = Api::default_namespaced(Client::new(mock_service, "default"));
+        let Err(err) = pods.get("test").await else {
+            panic!("get with a non-Status JSON error response should fail");
+        };
+        let Error::Api(status) = &err else {
+            panic!("expected Error::Api, got {err:?}");
+        };
+        assert_eq!(status.code, 403);
+        assert!(status.is_forbidden());
+        assert_eq!(status.reason, "Failed to parse error data");
+        assert!(
+            status.message.contains("Permission denied on resource"),
+            "{}",
+            status.message
+        );
         spawned.await.unwrap();
     }
 
