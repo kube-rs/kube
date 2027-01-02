@@ -1069,18 +1069,16 @@ impl Backoff for DefaultBackoff {
 mod tests {
     use std::{collections::BTreeMap, time::Duration};
 
-    use futures::StreamExt;
+    use futures::{StreamExt, TryStreamExt, stream::BoxStream};
+    use http::{Request, Response, StatusCode, header::CONTENT_LENGTH};
+    use http_body_util::{BodyExt, StreamBody};
     use k8s_openapi::{
         api::core::v1::ConfigMap,
         apimachinery::pkg::apis::meta::v1::{ListMeta, ObjectMeta},
     };
-    use futures::{StreamExt, TryStreamExt, stream::BoxStream};
-    use http::{Request, Response, StatusCode, header::CONTENT_LENGTH};
-    use http_body_util::{BodyExt, StreamBody};
-    use k8s_openapi::{api::core::v1::ConfigMap, apimachinery::pkg::apis::meta::v1::ObjectMeta};
     use kube_client::{
         Api, Client,
-        api::{ObjectList, ListParams, TypeMeta, WatchEvent, WatchParams},
+        api::{ListParams, ObjectList, TypeMeta, WatchEvent, WatchParams},
         client::Body,
         core::{
             ObjectList, Status,
