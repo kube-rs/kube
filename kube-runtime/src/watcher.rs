@@ -1081,7 +1081,7 @@ mod tests {
         api::{ListParams, ObjectList, TypeMeta, WatchEvent, WatchParams},
         client::Body,
         core::{
-            ObjectList, Status,
+            Status,
             watch::{Bookmark, BookmarkMeta},
         },
     };
