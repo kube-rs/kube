@@ -595,23 +595,31 @@ where
 fn read_path<P: AsRef<Path>>(path: P) -> io::Result<String> {
     let bytes = fs::read(&path)?;
     match bytes.as_slice() {
-        [0xFF, 0xFE, ..] => {
-            let utf16_data: Vec<u16> = bytes[2..]
-                .chunks(2)
-                .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
-                .collect();
+        [0xFF, 0xFE, rest @ ..] => {
+            let (chunks, remainder) = rest.as_chunks::<2>();
+            if !remainder.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Invalid UTF-16 LE: odd byte length",
+                ));
+            }
+            let utf16_data: Vec<u16> = chunks.iter().copied().map(u16::from_le_bytes).collect();
             String::from_utf16(&utf16_data)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid UTF-16 LE"))
         }
-        [0xFE, 0xFF, ..] => {
-            let utf16_data: Vec<u16> = bytes[2..]
-                .chunks(2)
-                .map(|chunk| u16::from_be_bytes([chunk[0], chunk[1]]))
-                .collect();
+        [0xFE, 0xFF, rest @ ..] => {
+            let (chunks, remainder) = rest.as_chunks::<2>();
+            if !remainder.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Invalid UTF-16 BE: odd byte length",
+                ));
+            }
+            let utf16_data: Vec<u16> = chunks.iter().copied().map(u16::from_be_bytes).collect();
             String::from_utf16(&utf16_data)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid UTF-16 BE"))
         }
-        [0xEF, 0xBB, 0xBF, ..] => String::from_utf8(bytes[3..].to_vec())
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8(rest.to_vec())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid UTF-8 BOM")),
         _ => {
             String::from_utf8(bytes).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid UTF-8"))
@@ -1170,6 +1178,32 @@ users:
             assert_eq!(cfg.clusters[0].name, "k3d-promstack");
             assert_eq!(cfg.contexts[0].name, "k3d-promstack");
             assert_eq!(cfg.auth_infos[0].name, "admin@k3d-k3s-default");
+        }
+    }
+
+    #[test]
+    fn read_path_rejects_odd_byte_utf16_without_panicking() {
+        let cases: &[&[u8]] = &[
+            // UTF-16 LE BOM with 1 or 3 trailing bytes
+            &[0xFF, 0xFE, b'a'],
+            &[0xFF, 0xFE, b'a', 0x00, b'b'],
+            // UTF-16 BE BOM with 1 or 3 trailing bytes
+            &[0xFE, 0xFF, b'a'],
+            &[0xFE, 0xFF, 0x00, b'a', b'b'],
+        ];
+
+        for bytes in cases {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(file.path(), bytes).unwrap();
+
+            let io_err = read_path(file.path()).expect_err("odd-byte UTF-16 must fail");
+            assert_eq!(io_err.kind(), io::ErrorKind::InvalidData);
+
+            let cfg_err = Kubeconfig::read_from(file.path()).expect_err("odd-byte UTF-16 must fail");
+            assert!(
+                matches!(cfg_err, KubeconfigError::ReadConfig(ref err, _) if err.kind() == io::ErrorKind::InvalidData),
+                "unexpected error for {bytes:02x?}: {cfg_err:?}"
+            );
         }
     }
 

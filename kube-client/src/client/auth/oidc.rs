@@ -356,7 +356,8 @@ impl Refresher {
             return Ok(endpoint);
         }
 
-        let discovery = format!("{}/.well-known/openid-configuration", self.issuer).parse::<Uri>()?;
+        let discovery = discovery_url(&self.issuer)?;
+
         let response = self.https_client.get(discovery).await?;
 
         if response.status().is_success() {
@@ -460,9 +461,40 @@ impl Refresher {
     }
 }
 
+/// Build the OIDC discovery URL, trimming a single trailing slash from `issuer`
+/// so an `idp-issuer-url` with a trailing `/` does not hit a doubled-slash path.
+fn discovery_url(issuer: &str) -> Result<Uri, http::uri::InvalidUri> {
+    let issuer = issuer.strip_suffix('/').unwrap_or(issuer);
+    format!("{issuer}/.well-known/openid-configuration").parse()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_url_trims_one_trailing_slash() {
+        let url = discovery_url("https://host/").expect("valid issuer");
+        assert_eq!(url.to_string(), "https://host/.well-known/openid-configuration");
+    }
+
+    #[test]
+    fn discovery_url_without_trailing_slash_unchanged() {
+        let url = discovery_url("https://host").expect("valid issuer");
+        assert_eq!(url.to_string(), "https://host/.well-known/openid-configuration");
+    }
+
+    #[test]
+    fn discovery_url_trims_only_one_trailing_slash() {
+        // Only one trailing slash is trimmed.
+        let url = discovery_url("https://host///").expect("valid issuer");
+        assert_eq!(url.to_string(), "https://host///.well-known/openid-configuration");
+    }
+
+    #[test]
+    fn discovery_url_error_parity_for_non_url_string() {
+        discovery_url("some_issuer").expect_err("non-URL issuer fails to parse");
+    }
 
     #[test]
     fn token_valid() {
