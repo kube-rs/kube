@@ -43,6 +43,7 @@ pub use params::{
 };
 
 use crate::Client;
+
 /// The generic Api abstraction
 ///
 /// This abstracts over a [`Request`] and a type `K` so that
@@ -375,8 +376,42 @@ where
 }
 
 impl<K> From<Api<K>> for Client {
-    fn from(api: Api<K>) -> Self {
+    fn from(mut api: Api<K>) -> Self {
+        api.client.drop_managed_fields = false;
         api.client
+    }
+}
+
+impl<K> Api<K> {
+    /// Omit `metadata.managedFields` from resource responses (KEP-5958).
+    ///
+    /// **IMPORTANT:** This is an alpha feature as of Kubernetes v1.38 and requires explicit _opt-in_
+    /// via feature flag (see [`ManagedFieldsOptOut`][managed-fields-opt-out] for more information).
+    ///
+    /// Requests server-side omission. Servers without support may still return managed fields.
+    /// Applies to lists, watches, write responses, and resource subresources;
+    /// request bodies are unchanged. Clones and watchers inherit this flag and behaviour.
+    /// Converting this API into a [`Client`] resets the flag to `false`.
+    /// Do not enable this when your application needs field ownership information.
+    ///
+    /// ```no_run
+    /// use k8s_openapi::api::core::v1::Pod;
+    /// use kube::{Api, Client, api::ListParams};
+    ///
+    /// # async fn example() -> Result<(), kube::Error> {
+    /// let pods: Api<Pod> = Api::all(Client::try_default().await?)
+    ///     .without_managed_fields();
+    /// let list = pods.list(&ListParams::default()).await?;
+    /// // Servers supporting KEP-5958 omit managed fields from the returned objects.
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// [managed-fields-opt-out]: https://kubernetes.io/docs/reference/command-line-tools-reference/kube-apiserver/
+    #[must_use]
+    pub fn without_managed_fields(mut self) -> Self {
+        self.client.drop_managed_fields = true;
+        self
     }
 }
 
@@ -385,7 +420,7 @@ impl<K> Debug for Api<K> {
         // Intentionally destructuring, to cause compile errors when new fields are added
         let Self {
             request,
-            client: _,
+            client,
             namespace,
             resource: _,
             scope,
@@ -397,6 +432,7 @@ impl<K> Debug for Api<K> {
             .field("client", &"...")
             .field("namespace", &namespace)
             .field("scope", &scope)
+            .field("drop_managed_fields", &client.drop_managed_fields)
             .finish()
     }
 }

@@ -57,8 +57,8 @@ tokio = { workspace = true, features = ["signal"] }
 
 [dev-dependencies]
 http.workspace = true
+tower = { workspace = true, features = ["util"] }
 http-body-util.workspace = true
-tower.workspace = true
 kube = { path = "../kube", features = ["derive", "client", "runtime"] }
 serde_json.workspace = true
 serde-saphyr.workspace = true
